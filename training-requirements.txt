@@ -1,0 +1,12 @@
+hopsworks
+pandas
+numpy
+polars
+scikit-learn
+matplotlib
+seaborn
+joblib
+papermill
+ipykernel
+nbformat
+openpyxl
