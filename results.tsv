@@ -1,4 +1,9 @@
 commit	f1	status	description
 9027261	0.083521	keep	baseline: hybrid IF+RF on 2M data
-37138d6	0.083189	discard	RF(200,d=10,leaf=5,{0:1,1:120}), IF max_samples=100K - slower, no better
-25169af	0.088090	keep	HistGBT(300,d=5,lr=0.05,l2=1.0) replaces RF - 15x faster, P=0.94
+cda853f	0.088676	keep	HGBT(500,d=7,lr=0.03,l2=0.5) BEST (+6.2% vs baseline)
+ef40cf1	0.085305	discard	drop IF - IF features confirmed valuable
+0d8637a	0.079814	discard	IF on all data
+94c55b6	0.075710	discard	early stopping
+fd00dd6	0.080342	discard	3-model ensemble
+c047a96	0.086563	discard	percentile thresholds
+3f3d3b1	0.085142	discard	HGBT(1000,d=8,lr=0.02) - overfit

@@ -276,7 +276,7 @@ def train_model(X_train, y_train=None):
         # Use sample_weight for class imbalance
         n_neg = (y_train == 0).sum()
         n_pos = y_train.sum()
-        sample_weight = np.where(y_train == 1, n_neg / n_pos, 1.0)
+        sample_weight = np.where(y_train == 1, np.sqrt(n_neg / n_pos), 1.0)
         start = time.time()
         rf_model = HistGradientBoostingClassifier(
             max_iter=500,
