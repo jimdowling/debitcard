@@ -292,12 +292,29 @@ def evaluate_model(model, X_test, y_true, images_dir):
     # Find optimal threshold using PR curve (maximize F1)
     if y_true is not None and y_true.sum() > 0:
         prec_vals, rec_vals, thresholds = precision_recall_curve(y_true, neg_scores)
+        # Optimize for F1 (beta=1)
         f1_vals = 2 * prec_vals[:-1] * rec_vals[:-1] / (prec_vals[:-1] + rec_vals[:-1] + 1e-10)
         best_idx = np.argmax(f1_vals)
         best_threshold = thresholds[best_idx]
-        y_pred = (neg_scores >= best_threshold).astype(int)
-        print(f"  Optimal threshold (max F1): {best_threshold:.4f} "
-              f"(F1={f1_vals[best_idx]:.4f}, P={prec_vals[best_idx]:.4f}, R={rec_vals[best_idx]:.4f})")
+
+        # Also try optimizing for F2 (recall-weighted) and pick whichever gives better F1
+        beta = 2.0
+        f2_vals = (1 + beta**2) * prec_vals[:-1] * rec_vals[:-1] / (beta**2 * prec_vals[:-1] + rec_vals[:-1] + 1e-10)
+        f2_best_idx = np.argmax(f2_vals)
+        f2_threshold = thresholds[f2_best_idx]
+        # Compute F1 at the F2-optimal threshold
+        y_pred_f2 = (neg_scores >= f2_threshold).astype(int)
+        f1_at_f2 = f1_score(y_true, y_pred_f2, zero_division=0)
+
+        if f1_at_f2 > f1_vals[best_idx]:
+            best_threshold = f2_threshold
+            y_pred = y_pred_f2
+            print(f"  Using F2-optimal threshold: {best_threshold:.4f} "
+                  f"(F1={f1_at_f2:.4f}, P={prec_vals[f2_best_idx]:.4f}, R={rec_vals[f2_best_idx]:.4f})")
+        else:
+            y_pred = (neg_scores >= best_threshold).astype(int)
+            print(f"  Using F1-optimal threshold: {best_threshold:.4f} "
+                  f"(F1={f1_vals[best_idx]:.4f}, P={prec_vals[best_idx]:.4f}, R={rec_vals[best_idx]:.4f})")
     else:
         # Fallback to default IF threshold
         predictions = model.predict(X_test)
