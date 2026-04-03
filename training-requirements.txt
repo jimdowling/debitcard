@@ -1,7 +1,3 @@
-hopsworks
-pandas
-numpy
-polars
 scikit-learn
 matplotlib
 seaborn

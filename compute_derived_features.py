@@ -504,9 +504,12 @@ FRAUD_DERIVED_FEATURES_CONFIG = {
 # Hopsworks insertion (with provenance via parents)
 # ---------------------------------------------------------------------------
 
+BATCH_SIZE = 250_000
+
+
 def create_and_insert_fg(fs, name: str, df: pl.DataFrame, config: dict,
                          parents: list = None):
-    """Create an online feature group (with parents for provenance) and insert data."""
+    """Create an online feature group (with parents for provenance) and insert data in batches."""
     print(f"\n  Creating feature group '{name}'...")
 
     kwargs = dict(
@@ -524,11 +527,26 @@ def create_and_insert_fg(fs, name: str, df: pl.DataFrame, config: dict,
 
     fg = fs.get_or_create_feature_group(**kwargs)
 
-    print(f"  Inserting {len(df):,} rows into '{name}'...")
+    total_rows = len(df)
+    num_batches = (total_rows + BATCH_SIZE - 1) // BATCH_SIZE
+    print(f"  Inserting {total_rows:,} rows into '{name}' ({num_batches} batches of {BATCH_SIZE:,})...")
+
     start = time.time()
-    fg.insert(df, wait=False)
+    rows_inserted = 0
+
+    for i in range(num_batches):
+        batch_start = i * BATCH_SIZE
+        batch_end = min(batch_start + BATCH_SIZE, total_rows)
+        batch_df = df.slice(batch_start, batch_end - batch_start)
+        print(f"    Batch {i + 1}/{num_batches}: inserting {len(batch_df):,} rows...")
+        fg.multi_part_insert(batch_df)
+        rows_inserted += len(batch_df)
+
+    print(f"  Finalizing multi-part insert for '{name}'...")
+    fg.finalize_multi_part_insert()
+
     elapsed = time.time() - start
-    print(f"  Inserted {len(df):,} rows in {elapsed:.1f}s ({len(df) / elapsed:.0f} rows/s)")
+    print(f"  Inserted {rows_inserted:,} rows in {elapsed:.1f}s ({rows_inserted / elapsed:.0f} rows/s)")
 
     print(f"  Triggering offline materialization for '{name}'...")
     try:

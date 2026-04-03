@@ -13,6 +13,7 @@ import datetime
 import string
 import sys
 import time
+from enum import Enum
 
 import numpy as np
 import polars as pl
@@ -62,6 +63,48 @@ DEBIT_NETWORK_WEIGHTS = [0.35, 0.25, 0.20, 0.12, 0.08]
 
 AUTH_REGIONS = ["US", "CA", "EU", "AP", "LA"]
 AUTH_REGION_WEIGHTS = [0.80, 0.05, 0.08, 0.05, 0.02]
+
+
+# ---------------------------------------------------------------------------
+# Fraud scheme configuration
+# ---------------------------------------------------------------------------
+
+class FraudScheme(Enum):
+    VELOCITY_SPIKE = "velocity_spike"
+    CARD_TESTING = "card_testing"
+    GEO_INCONSISTENCY = "geo_inconsistency"
+    MERCHANT_ANOMALY = "merchant_anomaly"
+    AMOUNT_ANOMALY = "amount_anomaly"
+    ODD_HOUR = "odd_hour"
+    HIGH_DECLINE_RATIO = "high_decline_ratio"
+    CROSS_ENTITY = "cross_entity"
+
+
+FRAUD_SCHEMES = list(FraudScheme)
+FRAUD_SCHEME_WEIGHTS = [0.20, 0.15, 0.15, 0.10, 0.15, 0.10, 0.08, 0.07]
+
+HIGH_RISK_MCC_CODES = [
+    "5944",  # Jewelry stores
+    "5094",  # Precious stones/metals
+    "7995",  # Gambling
+    "5045",  # Computers & peripherals
+    "5065",  # Electronic parts
+    "5946",  # Camera & photographic supply
+    "5964",  # Direct marketing — catalog
+]
+
+SUSPICIOUS_MERCHANT_NAMES = [
+    "CRYPTO EXCHANGE INTL", "GOLD BUYERS EXPRESS", "ONLINE GAMING SVCS",
+    "WIRE TRANSFER DEPOT", "PREPAID CARDS PLUS", "DIGITAL GOODS STORE",
+    "OVERSEAS ELECTRONICS", "GIFT CARD WAREHOUSE", "QUICK CASH ATM",
+    "UNTRACEABLE PAYMENTS", "FOREIGN EXCHANGE HUB", "VIRTUAL CARD SHOP",
+]
+
+GEO_SETS = [
+    ["US", "EU", "AP"],
+    ["US", "LA", "CA"],
+    ["EU", "AP", "LA"],
+]
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +200,354 @@ def power_law_indices(rng: np.random.Generator, pool_size: int, n: int, alpha: f
 
 
 # ---------------------------------------------------------------------------
+# Fraud overlay generation
+# ---------------------------------------------------------------------------
+
+def _make_empty_overlay(n: int) -> dict:
+    """Create an empty fraud overlay dict with arrays of length n."""
+    return {
+        "is_fraud": np.zeros(n, dtype=bool),
+        "scheme": np.full(n, "", dtype="U30"),
+        # Column overrides (NaN = no override for floats, "" = no override for strings)
+        "trans_amt": np.full(n, np.nan),
+        "vaa_score": np.full(n, np.nan),
+        "falcon_score": np.full(n, np.nan, dtype=np.float64),
+        "v24_hr_trans_cnt": np.full(n, -1, dtype=np.int32),
+        "v24_hr_mrch_ctgy_trans_cnt": np.full(n, -1, dtype=np.int32),
+        "v24_hr_mrch_ctgy_trans_amt": np.full(n, np.nan),
+        "travel_dist": np.full(n, np.nan),
+        "cash_vel": np.full(n, np.nan),
+        "auth_rgn": np.full(n, "", dtype="U5"),
+        "entry_code": np.full(n, "", dtype="U5"),
+        "decision_code": np.full(n, "", dtype="U5"),
+        "mcc": np.full(n, "", dtype="U5"),
+        "mrch_nm": np.full(n, "", dtype="U60"),
+        "cvv2_code": np.full(n, "", dtype="U5"),
+        "cvv_code": np.full(n, "", dtype="U5"),
+        "queue_flg": np.full(n, "", dtype="U5"),
+        "ecom_code": np.full(n, "", dtype="U5"),
+        "wallet_id": np.full(n, "", dtype="U30"),
+        "tkn_rqstr_id": np.full(n, "", dtype="U30"),
+        # sig_tran_aggr overrides
+        "sig_v6_hr_queued": np.full(n, -1, dtype=np.int32),
+        "sig_v24_hr_queued": np.full(n, -1, dtype=np.int32),
+        "sig_decln_amt": np.full(n, np.nan),
+        "sig_spend_ratio": np.full(n, np.nan),
+        "sig_tkn_dvc_crd_cnt": np.full(n, -1, dtype=np.int32),
+        "sig_tot_tkn_dvc_cnt": np.full(n, -1, dtype=np.int32),
+    }
+
+
+def _cluster_timestamps(shared_trans_dts: np.ndarray, indices: np.ndarray,
+                         base_ts: np.int64, window_minutes: int, rng: np.random.Generator):
+    """Override timestamps at indices to cluster within a window, with microsecond jitter."""
+    window_us = window_minutes * 60 * 1_000_000
+    offsets = rng.integers(0, window_us, size=len(indices))
+    # Add per-index jitter to avoid PK collisions
+    jitter = np.arange(len(indices)) * 1_000  # 1ms apart minimum
+    new_ts = base_ts + offsets + jitter
+    shared_trans_dts[indices] = new_ts.astype("datetime64[us]")
+
+
+def _apply_velocity_spike(card_indices: np.ndarray, shared_trans_dts: np.ndarray,
+                           overlay: dict, rng: np.random.Generator):
+    """Velocity spike: 10-20 rapid transactions within 30 minutes."""
+    n_fraud = min(rng.integers(10, 21), len(card_indices))
+    chosen = rng.choice(card_indices, size=n_fraud, replace=False)
+
+    # Cluster timestamps into a 30-minute window
+    base_ts = shared_trans_dts[card_indices[0]].astype(np.int64)
+    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 30, rng)
+
+    overlay["is_fraud"][chosen] = True
+    overlay["scheme"][chosen] = FraudScheme.VELOCITY_SPIKE.value
+    overlay["v24_hr_trans_cnt"][chosen] = rng.integers(10, 21, size=n_fraud).astype(np.int32)
+    overlay["v24_hr_mrch_ctgy_trans_cnt"][chosen] = rng.integers(5, 11, size=n_fraud).astype(np.int32)
+    overlay["falcon_score"][chosen] = rng.integers(600, 951, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(500, 900, size=n_fraud)
+    overlay["queue_flg"][chosen] = "Y"
+    # sig_tran_aggr
+    overlay["sig_v6_hr_queued"][chosen] = rng.integers(5, 16, size=n_fraud).astype(np.int32)
+    overlay["sig_v24_hr_queued"][chosen] = rng.integers(10, 21, size=n_fraud).astype(np.int32)
+    overlay["sig_spend_ratio"][chosen] = np.round(rng.uniform(3.0, 8.0, size=n_fraud), 3)
+
+
+def _apply_card_testing(card_indices: np.ndarray, shared_trans_dts: np.ndarray,
+                         overlay: dict, rng: np.random.Generator):
+    """Card testing: many small-amount transactions ($0.01-$5) within 2 hours."""
+    n_fraud = min(rng.integers(5, 16), len(card_indices))
+    chosen = rng.choice(card_indices, size=n_fraud, replace=False)
+
+    base_ts = shared_trans_dts[card_indices[0]].astype(np.int64)
+    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 120, rng)
+
+    overlay["is_fraud"][chosen] = True
+    overlay["scheme"][chosen] = FraudScheme.CARD_TESTING.value
+    overlay["trans_amt"][chosen] = np.round(rng.uniform(0.01, 5.00, size=n_fraud), 2)
+    overlay["mcc"][chosen] = rng.choice(["5999", "4829"], size=n_fraud)
+    overlay["entry_code"][chosen] = "09"
+    overlay["v24_hr_trans_cnt"][chosen] = rng.integers(8, 16, size=n_fraud).astype(np.int32)
+    overlay["falcon_score"][chosen] = rng.integers(400, 800, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(300, 700, size=n_fraud)
+    # Mix of approvals and declines
+    decisions = rng.choice(["A", "D"], size=n_fraud, p=[0.3, 0.7])
+    overlay["decision_code"][chosen] = decisions
+    overlay["sig_decln_amt"][chosen] = np.where(
+        decisions == "D",
+        np.round(rng.uniform(0.01, 5.00, size=n_fraud), 2),
+        0.0,
+    )
+
+
+def _apply_geo_inconsistency(card_indices: np.ndarray, shared_trans_dts: np.ndarray,
+                               overlay: dict, rng: np.random.Generator):
+    """Geographic inconsistency: rapid region/entry-mode switching (impossible travel)."""
+    n_fraud = min(rng.integers(4, 10), len(card_indices))
+    chosen = rng.choice(card_indices, size=n_fraud, replace=False)
+
+    # Cluster within 2 hours
+    base_ts = shared_trans_dts[card_indices[0]].astype(np.int64)
+    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 120, rng)
+
+    overlay["is_fraud"][chosen] = True
+    overlay["scheme"][chosen] = FraudScheme.GEO_INCONSISTENCY.value
+
+    # Alternate regions
+    geo_set = GEO_SETS[rng.integers(0, len(GEO_SETS))]
+    regions = [geo_set[i % len(geo_set)] for i in range(n_fraud)]
+    overlay["auth_rgn"][chosen] = regions
+
+    # Alternate entry modes
+    entry_modes = ["05", "09", "81"]
+    entries = [entry_modes[i % len(entry_modes)] for i in range(n_fraud)]
+    overlay["entry_code"][chosen] = entries
+
+    overlay["travel_dist"][chosen] = np.round(rng.uniform(1000, 5000, size=n_fraud), 1)
+    overlay["falcon_score"][chosen] = rng.integers(700, 1000, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(600, 950, size=n_fraud)
+
+
+def _apply_merchant_anomaly(card_indices: np.ndarray, shared_trans_dts: np.ndarray,
+                              overlay: dict, rng: np.random.Generator):
+    """Merchant anomaly: purchases at high-risk MCCs unusual for the cardholder."""
+    n_fraud = min(rng.integers(3, 8), len(card_indices))
+    chosen = rng.choice(card_indices, size=n_fraud, replace=False)
+
+    overlay["is_fraud"][chosen] = True
+    overlay["scheme"][chosen] = FraudScheme.MERCHANT_ANOMALY.value
+    overlay["mcc"][chosen] = rng.choice(HIGH_RISK_MCC_CODES, size=n_fraud)
+    overlay["mrch_nm"][chosen] = rng.choice(SUSPICIOUS_MERCHANT_NAMES, size=n_fraud)
+    overlay["falcon_score"][chosen] = rng.integers(500, 801, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(400, 750, size=n_fraud)
+    overlay["v24_hr_mrch_ctgy_trans_amt"][chosen] = np.round(rng.uniform(500, 5000, size=n_fraud), 2)
+
+
+def _apply_amount_anomaly(card_indices: np.ndarray, shared_trans_dts: np.ndarray,
+                            overlay: dict, rng: np.random.Generator):
+    """Amount anomaly: unusual amounts — very high, round, or just-below-limit."""
+    n_fraud = min(rng.integers(3, 8), len(card_indices))
+    chosen = rng.choice(card_indices, size=n_fraud, replace=False)
+
+    overlay["is_fraud"][chosen] = True
+    overlay["scheme"][chosen] = FraudScheme.AMOUNT_ANOMALY.value
+
+    # Mix of 3 sub-patterns
+    amounts = np.empty(n_fraud)
+    for i in range(n_fraud):
+        pattern = rng.integers(0, 3)
+        if pattern == 0:  # Very high
+            amounts[i] = round(rng.uniform(3000, 9999), 2)
+        elif pattern == 1:  # Round numbers
+            amounts[i] = rng.choice([500.0, 1000.0, 2000.0, 2500.0, 3000.0, 5000.0])
+        else:  # Just below limit
+            amounts[i] = rng.choice([499.99, 999.99, 2499.99, 4999.99, 9999.99])
+
+    overlay["trans_amt"][chosen] = amounts
+    overlay["falcon_score"][chosen] = rng.integers(600, 901, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(500, 850, size=n_fraud)
+    overlay["sig_spend_ratio"][chosen] = np.round(rng.uniform(4.0, 10.0, size=n_fraud), 3)
+
+
+def _apply_odd_hour(card_indices: np.ndarray, shared_trans_dts: np.ndarray,
+                      overlay: dict, rng: np.random.Generator):
+    """Unusual time-of-day: transactions at 2-5 AM."""
+    n_fraud = min(rng.integers(3, 8), len(card_indices))
+    chosen = rng.choice(card_indices, size=n_fraud, replace=False)
+
+    # Shift timestamps to 2-5 AM
+    for idx in chosen:
+        ts = shared_trans_dts[idx].astype("datetime64[D]").astype(np.int64) * 86400 * 1_000_000
+        hour_offset = rng.uniform(2.0, 5.0) * 3600 * 1_000_000
+        jitter = rng.integers(0, 3600 * 1_000_000)
+        shared_trans_dts[idx] = np.datetime64(int(ts + hour_offset + jitter), "us")
+
+    overlay["is_fraud"][chosen] = True
+    overlay["scheme"][chosen] = FraudScheme.ODD_HOUR.value
+    overlay["entry_code"][chosen] = rng.choice(["09", "80", "81"], size=n_fraud)
+    overlay["falcon_score"][chosen] = rng.integers(400, 701, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(300, 600, size=n_fraud)
+
+
+def _apply_high_decline_ratio(card_indices: np.ndarray, shared_trans_dts: np.ndarray,
+                                overlay: dict, rng: np.random.Generator):
+    """High decline-to-approval ratio: N-1 declines then 1 approval."""
+    n_fraud = min(rng.integers(4, 10), len(card_indices))
+    chosen = rng.choice(card_indices, size=n_fraud, replace=False)
+
+    base_ts = shared_trans_dts[card_indices[0]].astype(np.int64)
+    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 90, rng)
+
+    overlay["is_fraud"][chosen] = True
+    overlay["scheme"][chosen] = FraudScheme.HIGH_DECLINE_RATIO.value
+
+    # All declined except last one approved
+    decisions = np.full(n_fraud, "D")
+    decisions[-1] = "A"
+    overlay["decision_code"][chosen] = decisions
+
+    # CVV: "N" for declines, "M" for final approval
+    cvv2 = np.full(n_fraud, "N")
+    cvv2[-1] = "M"
+    overlay["cvv2_code"][chosen] = cvv2
+    cvv = np.full(n_fraud, "N")
+    cvv[-1] = "M"
+    overlay["cvv_code"][chosen] = cvv
+
+    # Escalating falcon scores
+    base_score = rng.integers(400, 600)
+    escalation = np.linspace(0, 400, n_fraud)
+    scores = np.clip(base_score + escalation, 0, 999).astype(np.float64)
+    overlay["falcon_score"][chosen] = scores
+    overlay["vaa_score"][chosen] = rng.uniform(500, 850, size=n_fraud)
+
+    # Declined amounts for sig_tran_aggr
+    decline_amts = np.round(rng.lognormal(4, 1, size=n_fraud), 2)
+    overlay["sig_decln_amt"][chosen] = np.where(decisions == "D", decline_amts, 0.0)
+    overlay["sig_v6_hr_queued"][chosen] = rng.integers(3, 10, size=n_fraud).astype(np.int32)
+
+
+def _apply_cross_entity(card_indices_list: list[np.ndarray], shared_trans_dts: np.ndarray,
+                          overlay: dict, rng: np.random.Generator):
+    """Cross-entity linking: same wallet/token across multiple cards."""
+    shared_wallet = f"WLT_FRAUD_{rng.integers(10000, 99999)}"
+    shared_token = f"TR_FRAUD_{rng.integers(100000, 999999)}"
+
+    for card_indices in card_indices_list:
+        n_fraud = min(rng.integers(3, 8), len(card_indices))
+        chosen = rng.choice(card_indices, size=n_fraud, replace=False)
+
+        overlay["is_fraud"][chosen] = True
+        overlay["scheme"][chosen] = FraudScheme.CROSS_ENTITY.value
+        overlay["wallet_id"][chosen] = shared_wallet
+        overlay["tkn_rqstr_id"][chosen] = shared_token
+        overlay["falcon_score"][chosen] = rng.integers(400, 800, size=n_fraud).astype(np.float64)
+        overlay["vaa_score"][chosen] = rng.uniform(350, 700, size=n_fraud)
+        overlay["sig_tkn_dvc_crd_cnt"][chosen] = rng.integers(5, 16, size=n_fraud).astype(np.int32)
+        overlay["sig_tot_tkn_dvc_cnt"][chosen] = rng.integers(10, 31, size=n_fraud).astype(np.int32)
+
+
+def generate_fraud_plan(
+    shared_crd_nums: np.ndarray,
+    shared_trans_dts: np.ndarray,
+    card_pool: np.ndarray,
+    rng: np.random.Generator,
+    fraud_rate: float = 0.025,
+) -> dict:
+    """Generate a fraud overlay plan that assigns realistic fraud schemes to cards.
+
+    Selects a fraction of unique cards as 'fraud cards', assigns each one or two
+    fraud schemes, and generates per-transaction column overrides in an overlay dict.
+    Mutates shared_trans_dts in-place for timestamp clustering schemes.
+
+    Returns overlay dict with per-position override arrays.
+    """
+    n = len(shared_crd_nums)
+    overlay = _make_empty_overlay(n)
+
+    # Group transaction indices by card
+    unique_cards, inverse = np.unique(shared_crd_nums, return_inverse=True)
+    card_to_indices = {}
+    for card_idx_val in range(len(unique_cards)):
+        card_to_indices[unique_cards[card_idx_val]] = np.where(inverse == card_idx_val)[0]
+
+    # Select fraud cards
+    n_fraud_cards = max(1, int(len(unique_cards) * fraud_rate))
+    fraud_card_indices = rng.choice(len(unique_cards), size=n_fraud_cards, replace=False)
+    fraud_card_names = unique_cards[fraud_card_indices]
+    fraud_cards = set(fraud_card_names.tolist())
+
+    # Assign schemes to fraud cards
+    scheme_weights = np.array(FRAUD_SCHEME_WEIGHTS, dtype=float)
+    scheme_weights /= scheme_weights.sum()
+
+    # Reserve some cards for cross-entity linking (groups of 3-5)
+    cross_entity_count = max(1, int(n_fraud_cards * 0.07))
+    cross_entity_groups = []
+    ce_cards_used = 0
+    while ce_cards_used < cross_entity_count and ce_cards_used + 3 <= n_fraud_cards:
+        group_size = min(rng.integers(3, 6), n_fraud_cards - ce_cards_used)
+        group_cards = fraud_card_names[ce_cards_used:ce_cards_used + group_size]
+        cross_entity_groups.append([card_to_indices[c] for c in group_cards])
+        ce_cards_used += group_size
+
+    # Remaining cards get individual schemes (exclude cross-entity index)
+    remaining_cards = fraud_card_names[ce_cards_used:]
+
+    # Non-cross-entity scheme weights (renormalize without cross_entity)
+    individual_schemes = FRAUD_SCHEMES[:-1]  # exclude CROSS_ENTITY
+    ind_weights = scheme_weights[:-1].copy()
+    ind_weights /= ind_weights.sum()
+
+    scheme_appliers = {
+        FraudScheme.VELOCITY_SPIKE: _apply_velocity_spike,
+        FraudScheme.CARD_TESTING: _apply_card_testing,
+        FraudScheme.GEO_INCONSISTENCY: _apply_geo_inconsistency,
+        FraudScheme.MERCHANT_ANOMALY: _apply_merchant_anomaly,
+        FraudScheme.AMOUNT_ANOMALY: _apply_amount_anomaly,
+        FraudScheme.ODD_HOUR: _apply_odd_hour,
+        FraudScheme.HIGH_DECLINE_RATIO: _apply_high_decline_ratio,
+    }
+
+    scheme_counts = {s.value: 0 for s in FraudScheme}
+
+    # Apply individual schemes
+    for card in remaining_cards:
+        indices = card_to_indices[card]
+        if len(indices) < 3:
+            continue
+        scheme = rng.choice(individual_schemes, p=ind_weights)
+        scheme_appliers[scheme](indices, shared_trans_dts, overlay, rng)
+        scheme_counts[scheme.value] += 1
+
+    # Apply cross-entity scheme
+    for group in cross_entity_groups:
+        _apply_cross_entity(group, shared_trans_dts, overlay, rng)
+        scheme_counts[FraudScheme.CROSS_ENTITY.value] += 1
+
+    fraud_count = overlay["is_fraud"].sum()
+    print(f"  Fraud transactions: {fraud_count:,} ({100 * fraud_count / n:.2f}%)")
+    print(f"  Fraud cards: {len(fraud_cards):,}")
+    print(f"  Scheme distribution:")
+    for scheme_name, count in scheme_counts.items():
+        if count > 0:
+            print(f"    {scheme_name}: {count} cards")
+
+    overlay["fraud_cards"] = fraud_cards
+    return overlay
+
+
+def slice_fraud_overlay(overlay: dict, start: int, end: int) -> dict:
+    """Slice all arrays in a fraud overlay to [start:end]."""
+    sliced = {}
+    for key, val in overlay.items():
+        if isinstance(val, np.ndarray):
+            sliced[key] = val[start:end]
+        else:
+            sliced[key] = val
+    return sliced
+
+
+# ---------------------------------------------------------------------------
 # Table generators
 # ---------------------------------------------------------------------------
 
@@ -170,6 +561,7 @@ def generate_trans_crd_authrztn(
     rng: np.random.Generator,
     shared_crd_nums: np.ndarray = None,
     shared_trans_dts: np.ndarray = None,
+    fraud_overlay: dict = None,
 ) -> pl.DataFrame:
     """Generate trans_crd_authrztn table."""
     print(f"  Generating trans_crd_authrztn ({n:,} rows)...")
@@ -284,6 +676,61 @@ def generate_trans_crd_authrztn(
     tkn_mask = rng.random(n) < 0.40
     tkn = [None if tkn_mask[i] else tkn[i] for i in range(n)]
 
+    # ---- Apply fraud overlay overrides ----
+    if fraud_overlay is not None:
+        fm = fraud_overlay["is_fraud"]
+        if fm.any():
+            # Amount overrides
+            amt_mask = fm & ~np.isnan(fraud_overlay["trans_amt"])
+            trans_amts[amt_mask] = fraud_overlay["trans_amt"][amt_mask]
+            # Risk score overrides
+            vaa_mask = fm & ~np.isnan(fraud_overlay["vaa_score"])
+            vaa_scores[vaa_mask] = fraud_overlay["vaa_score"][vaa_mask]
+            fscr_mask = fm & ~np.isnan(fraud_overlay["falcon_score"])
+            falcon_scores[fscr_mask] = fraud_overlay["falcon_score"][fscr_mask].astype(np.int32)
+            # Velocity overrides
+            v24_mask = fm & (fraud_overlay["v24_hr_trans_cnt"] >= 0)
+            _24_hr_trans_cnt[v24_mask] = fraud_overlay["v24_hr_trans_cnt"][v24_mask]
+            vmcc_mask = fm & (fraud_overlay["v24_hr_mrch_ctgy_trans_cnt"] >= 0)
+            _24_hr_mrch_ctgy_trans_cnt[vmcc_mask] = fraud_overlay["v24_hr_mrch_ctgy_trans_cnt"][vmcc_mask]
+            vamt_mask = fm & ~np.isnan(fraud_overlay["v24_hr_mrch_ctgy_trans_amt"])
+            _24_hr_mrch_ctgy_trans_amt[vamt_mask] = fraud_overlay["v24_hr_mrch_ctgy_trans_amt"][vamt_mask]
+            # Travel distance
+            td_mask = fm & ~np.isnan(fraud_overlay["travel_dist"])
+            travel_dist[td_mask] = fraud_overlay["travel_dist"][td_mask]
+            # Cash velocity
+            cv_mask = fm & ~np.isnan(fraud_overlay["cash_vel"])
+            cash_vel[cv_mask] = fraud_overlay["cash_vel"][cv_mask]
+            # String column overrides
+            rgn_mask = fm & (fraud_overlay["auth_rgn"] != "")
+            auth_rgn[rgn_mask] = fraud_overlay["auth_rgn"][rgn_mask]
+            ent_mask = fm & (fraud_overlay["entry_code"] != "")
+            entry_codes[ent_mask] = fraud_overlay["entry_code"][ent_mask]
+            dec_mask = fm & (fraud_overlay["decision_code"] != "")
+            decision_codes[dec_mask] = fraud_overlay["decision_code"][dec_mask]
+            mcc_mask = fm & (fraud_overlay["mcc"] != "")
+            mcc[mcc_mask] = fraud_overlay["mcc"][mcc_mask]
+            mrch_nm_mask = fm & (fraud_overlay["mrch_nm"] != "")
+            mrch_names[mrch_nm_mask] = fraud_overlay["mrch_nm"][mrch_nm_mask]
+            cvv2_mask = fm & (fraud_overlay["cvv2_code"] != "")
+            cvv2_codes[cvv2_mask] = fraud_overlay["cvv2_code"][cvv2_mask]
+            cvv_mask = fm & (fraud_overlay["cvv_code"] != "")
+            cvv_codes[cvv_mask] = fraud_overlay["cvv_code"][cvv_mask]
+            q_mask = fm & (fraud_overlay["queue_flg"] != "")
+            queue_flg[q_mask] = fraud_overlay["queue_flg"][q_mask]
+            ecom_mask = fm & (fraud_overlay["ecom_code"] != "")
+            ecom_codes[ecom_mask] = fraud_overlay["ecom_code"][ecom_mask]
+            # Wallet ID overrides (rebuild list for proper null handling)
+            wlt_ov_mask = fm & (fraud_overlay["wallet_id"] != "")
+            if wlt_ov_mask.any():
+                for i in np.where(wlt_ov_mask)[0]:
+                    wlt[i] = fraud_overlay["wallet_id"][i]
+            # Token requestor overrides (rebuild list for proper null handling)
+            tkn_ov_mask = fm & (fraud_overlay["tkn_rqstr_id"] != "")
+            if tkn_ov_mask.any():
+                for i in np.where(tkn_ov_mask)[0]:
+                    tkn[i] = fraud_overlay["tkn_rqstr_id"][i]
+
     # Measurement period date (first of month)
     trans_dt_series = pl.Series("trans_dt", trans_dts)
     msrmnt_dates = trans_dt_series.cast(pl.Date).dt.truncate("1mo")
@@ -336,6 +783,7 @@ def generate_trans_card_authrzn_sig_tran_aggr(
     rng: np.random.Generator,
     shared_crd_nums: np.ndarray = None,
     shared_trans_dts: np.ndarray = None,
+    fraud_overlay: dict = None,
 ) -> pl.DataFrame:
     """Generate trans_card_authrzn_sig_tran_aggr table (1:1 with transactions)."""
     print(f"  Generating trans_card_authrzn_sig_tran_aggr ({n:,} rows)...")
@@ -385,6 +833,45 @@ def generate_trans_card_authrzn_sig_tran_aggr(
     report_strs = [str(d).replace("-", "") for d in report_dt_arr]
     report_dates = [report_strs[i] if report_mask[i] else None for i in range(n)]
 
+    # ---- Apply fraud overlay overrides ----
+    if fraud_overlay is not None:
+        fm = fraud_overlay["is_fraud"]
+        if fm.any():
+            # All fraud transactions get drvd_trans_frd_ind=1
+            drvd_frd[fm] = 1
+            # Decision-based fraud indicator split
+            dec_ov = fraud_overlay["decision_code"]
+            has_dec = fm & (dec_ov != "")
+            apprd_frd[has_dec & (dec_ov == "A")] = 1
+            dcln_frd[has_dec & (dec_ov == "D")] = 1
+            # For fraud rows without explicit decision override, default to approved fraud
+            no_dec = fm & (dec_ov == "")
+            apprd_frd[no_dec] = 1
+
+            # Queued count overrides
+            q6_mask = fm & (fraud_overlay["sig_v6_hr_queued"] >= 0)
+            _6hr_cnt[q6_mask] = fraud_overlay["sig_v6_hr_queued"][q6_mask]
+            q24_mask = fm & (fraud_overlay["sig_v24_hr_queued"] >= 0)
+            _24hr_cnt[q24_mask] = fraud_overlay["sig_v24_hr_queued"][q24_mask]
+
+            # Declined amount override
+            da_mask = fm & ~np.isnan(fraud_overlay["sig_decln_amt"])
+            decln_amt[da_mask] = fraud_overlay["sig_decln_amt"][da_mask]
+
+            # Spend ratio override
+            sr_mask = fm & ~np.isnan(fraud_overlay["sig_spend_ratio"])
+            spend_ratio[sr_mask] = fraud_overlay["sig_spend_ratio"][sr_mask]
+
+            # Token/device count overrides
+            tdc_mask = fm & (fraud_overlay["sig_tkn_dvc_crd_cnt"] >= 0)
+            tkn_dvc_cnt[tdc_mask] = fraud_overlay["sig_tkn_dvc_crd_cnt"][tdc_mask]
+            ttdc_mask = fm & (fraud_overlay["sig_tot_tkn_dvc_cnt"] >= 0)
+            tot_dvc_cnt[ttdc_mask] = fraud_overlay["sig_tot_tkn_dvc_cnt"][ttdc_mask]
+
+            # All fraud rows get a fraud report date
+            for i in np.where(fm)[0]:
+                report_dates[i] = report_strs[i]
+
     trans_dt_series = pl.Series("trans_dt", trans_dts)
     msrmnt_dates = trans_dt_series.cast(pl.Date).dt.truncate("1mo")
 
@@ -417,6 +904,7 @@ def generate_dbt_crd_trans_dly_aggr_crd(
     card_pool: np.ndarray,
     rng: np.random.Generator,
     transaction_cards: np.ndarray = None,
+    fraud_cards: set = None,
 ) -> pl.DataFrame:
     """Generate dbt_crd_trans_dly_aggr_crd table (daily card aggregation)."""
     print(f"  Generating dbt_crd_trans_dly_aggr_crd ({n:,} rows)...")
@@ -438,6 +926,15 @@ def generate_dbt_crd_trans_dly_aggr_crd(
 
     wkly_amt = np.round(np.clip(rng.lognormal(5, 1.0, n), 0, 50000), 2)
     spend_ratio = np.round(np.clip(rng.normal(1.0, 0.4, n), 0, 10), 3)
+
+    # Boost aggregation values for fraud cards
+    if fraud_cards:
+        fraud_mask = np.isin(crd_nums, list(fraud_cards))
+        n_fraud = fraud_mask.sum()
+        if n_fraud > 0:
+            wkly_amt[fraud_mask] *= rng.uniform(3.0, 8.0, size=n_fraud)
+            wkly_amt[fraud_mask] = np.round(np.clip(wkly_amt[fraud_mask], 0, 200000), 2)
+            spend_ratio[fraud_mask] = np.round(rng.uniform(3.0, 10.0, size=n_fraud), 3)
 
     df = pl.DataFrame({
         "crd_num": crd_nums,
@@ -714,6 +1211,10 @@ def main():
                         help="Random seed for reproducibility (default: 42)")
     parser.add_argument("--generate-only", action="store_true",
                         help="Only generate data, skip Hopsworks insertion")
+    parser.add_argument("--fraud-rate", type=float, default=0.025,
+                        help="Fraction of unique cards with fraud patterns (default: 0.025)")
+    parser.add_argument("--no-fraud-patterns", action="store_true",
+                        help="Disable realistic fraud patterns (use random fraud flags)")
     args = parser.parse_args()
 
     trans_rows = args.rows
@@ -773,6 +1274,19 @@ def main():
     print(f"  Shared keys: {trans_rows:,} transactions across "
           f"{len(transaction_cards):,} unique cards")
 
+    # Generate fraud overlay (mutates shared_trans_dts in-place for clustering)
+    fraud_overlay = None
+    fraud_cards_set = set()
+    if not args.no_fraud_patterns:
+        print("Generating fraud patterns...")
+        fraud_overlay = generate_fraud_plan(
+            shared_crd_nums, shared_trans_dts, card_pool, rng,
+            fraud_rate=args.fraud_rate,
+        )
+        fraud_cards_set = fraud_overlay.get("fraud_cards", set())
+    else:
+        print("Fraud patterns disabled (--no-fraud-patterns)")
+
     # Batch offset trackers: each generator slices from the shared arrays
     trans_offset = [0]
     sig_offset = [0]
@@ -780,20 +1294,24 @@ def main():
     def _trans_generator(n):
         s = trans_offset[0]
         trans_offset[0] += n
+        batch_overlay = slice_fraud_overlay(fraud_overlay, s, s + n) if fraud_overlay else None
         return generate_trans_crd_authrztn(
             n, card_pool, merchant_names, processor_ids, wallet_ids,
             token_requestor_ids, rng,
             shared_crd_nums=shared_crd_nums[s:s + n],
             shared_trans_dts=shared_trans_dts[s:s + n],
+            fraud_overlay=batch_overlay,
         )
 
     def _sig_generator(n):
         s = sig_offset[0]
         sig_offset[0] += n
+        batch_overlay = slice_fraud_overlay(fraud_overlay, s, s + n) if fraud_overlay else None
         return generate_trans_card_authrzn_sig_tran_aggr(
             n, card_pool, rng,
             shared_crd_nums=shared_crd_nums[s:s + n],
             shared_trans_dts=shared_trans_dts[s:s + n],
+            fraud_overlay=batch_overlay,
         )
 
     generators = {
@@ -801,6 +1319,7 @@ def main():
         "trans_card_authrzn_sig_tran_aggr": _sig_generator,
         "dbt_crd_trans_dly_aggr_crd": lambda n: generate_dbt_crd_trans_dly_aggr_crd(
             n, card_pool, rng, transaction_cards=transaction_cards,
+            fraud_cards=fraud_cards_set,
         ),
         "acct_ttl_tax_cert": lambda n: generate_acct_ttl_tax_cert(
             n, acct_pool, rng

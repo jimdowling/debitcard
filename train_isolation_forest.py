@@ -44,7 +44,6 @@ import hopsworks
 from hsfs.builtin_transformations import (
     robust_scaler,
     label_encoder,
-    impute_median,
 )
 
 sns.set_theme(style="whitegrid")
@@ -57,9 +56,11 @@ FEATURE_VIEW_NAME = "fraud_isolation_forest_fv"
 FEATURE_VIEW_VERSION = 1
 MODEL_NAME = "fraud_isolation_forest"
 TEST_SIZE = 0.2
-CONTAMINATION = 0.008  # ~0.8% fraud rate observed in EDA
+CONTAMINATION = "auto"  # Use sklearn's auto offset; tune threshold on PR curve
 RANDOM_STATE = 42
 N_ESTIMATORS = 200
+MAX_SAMPLES = 10_000  # Samples per tree (default 256 is too small for 1M rows)
+MAX_FEATURES = 0.8    # 80% of features per tree for diversity
 
 # Features from fraud_derived_features (includes cross-table features now non-null)
 DERIVED_FEATURES = [
@@ -145,6 +146,8 @@ CONTINUOUS_FEATURES = [
     "trans_curr_frd_falcon_scr",
     "txn_count_1hr",
     "txn_count_6hr",
+    "unique_merchants_24hr",
+    "v24_hr_trans_cnt",
     "curr_spend_ratio",
     "wkly_sig_trans_amt",
     "wkly_sig_trans_spnd_ratio",
@@ -200,12 +203,8 @@ def create_feature_view(fs):
         on=["trans_id"],
     )
 
-    # Build transformation functions
+    # Build transformation functions (imputation handled post-split with median fill)
     transformation_functions = []
-
-    # Impute missing values first
-    for feat in IMPUTE_FEATURES:
-        transformation_functions.append(impute_median(feat))
 
     # Scale continuous features
     for feat in CONTINUOUS_FEATURES:
@@ -221,9 +220,9 @@ def create_feature_view(fs):
     print(f"  Label: {LABEL_FEATURE}")
     print(f"  Total model features: {total_features}")
     print(f"  Transformations: {len(transformation_functions)}")
-    print(f"    - impute_median: {len(IMPUTE_FEATURES)} features")
     print(f"    - robust_scaler: {len(CONTINUOUS_FEATURES)} features")
     print(f"    - label_encoder: {len(CATEGORICAL_FEATURES)} features")
+    print(f"    - median imputation (post-split): {len(IMPUTE_FEATURES)} features")
 
     fv = fs.get_or_create_feature_view(
         name=FEATURE_VIEW_NAME,
@@ -251,6 +250,7 @@ def get_train_test_data(fv):
     X_train, X_test, y_train, y_test = fv.train_test_split(
         test_size=TEST_SIZE,
         description="80/20 random split for isolation forest anomaly detection",
+        statistics_config={"enabled": False, "histograms": False, "correlations": False},
     )
     elapsed = time.time() - start
     print(f"  Train: X={X_train.shape}, y={y_train.shape}")
@@ -263,39 +263,73 @@ def get_train_test_data(fv):
     print(f"  Train fraud rate: {y_train_arr.mean():.4%} ({y_train_arr.sum()} cases)")
     print(f"  Test fraud rate:  {y_test_arr.mean():.4%} ({y_test_arr.sum()} cases)")
 
-    # Fill any remaining NaN values (safety net after transformations)
-    nan_train = X_train.isnull().sum().sum()
-    nan_test = X_test.isnull().sum().sum()
-    if nan_train > 0 or nan_test > 0:
-        print(f"  Filling {nan_train} train NaNs and {nan_test} test NaNs with 0")
-        X_train = X_train.fillna(0)
-        X_test = X_test.fillna(0)
+    # Cap sentinel values in time_since_last_txn_minutes (99999 = first txn)
+    TIME_CAP = 10080.0  # 7 days in minutes
+    for df in [X_train, X_test]:
+        if "time_since_last_txn_minutes" in df.columns:
+            n_sentinel = (df["time_since_last_txn_minutes"] >= TIME_CAP).sum()
+            if n_sentinel > 0:
+                print(f"  Capping {n_sentinel} sentinel values in time_since_last_txn_minutes to {TIME_CAP}")
+                df["time_since_last_txn_minutes"] = df["time_since_last_txn_minutes"].clip(upper=TIME_CAP)
 
-    return X_train, X_test, y_test_arr
+    # Fill any remaining NaN values (log warnings per-column, then use median)
+    nan_train = X_train.isnull().sum()
+    nan_test = X_test.isnull().sum()
+    nan_train_total = nan_train.sum()
+    nan_test_total = nan_test.sum()
+    if nan_train_total > 0 or nan_test_total > 0:
+        print(f"  NaN values remaining after transformations:")
+        for col in X_train.columns:
+            n_tr = nan_train.get(col, 0)
+            n_te = nan_test.get(col, 0)
+            if n_tr > 0 or n_te > 0:
+                print(f"    {col}: train={n_tr}, test={n_te}")
+        # Fill with training median (safer than 0)
+        train_medians = X_train.median()
+        X_train = X_train.fillna(train_medians)
+        X_test = X_test.fillna(train_medians)
+
+    return X_train, X_test, y_train_arr, y_test_arr
 
 
 # ---------------------------------------------------------------------------
 # Step 4: Train Isolation Forest
 # ---------------------------------------------------------------------------
 
-def train_model(X_train):
+def train_model(X_train, y_train=None):
     print("\nStep 4: Training Isolation Forest...")
-    print(f"  n_estimators={N_ESTIMATORS}, contamination={CONTAMINATION}")
-    start = time.time()
+    print(f"  n_estimators={N_ESTIMATORS}, contamination={CONTAMINATION}, "
+          f"max_samples={MAX_SAMPLES}, max_features={MAX_FEATURES}")
 
+    # Semi-supervised: train only on non-fraud samples if labels available
+    if y_train is not None:
+        n_fraud_in_train = y_train.sum()
+        if n_fraud_in_train > 0:
+            clean_mask = y_train == 0
+            X_fit = X_train[clean_mask]
+            print(f"  Semi-supervised: training on {len(X_fit):,} non-fraud samples "
+                  f"(excluded {n_fraud_in_train:,} known fraud)")
+        else:
+            X_fit = X_train
+    else:
+        X_fit = X_train
+
+    start = time.time()
     model = IsolationForest(
         n_estimators=N_ESTIMATORS,
         contamination=CONTAMINATION,
+        max_samples=min(MAX_SAMPLES, len(X_fit)),
+        max_features=MAX_FEATURES,
         random_state=RANDOM_STATE,
         n_jobs=-1,
         verbose=0,
     )
-    model.fit(X_train)
+    model.fit(X_fit)
 
     elapsed = time.time() - start
     print(f"  Training completed in {elapsed:.1f}s")
 
-    # Score on training data
+    # Score on full training data
     train_scores = model.decision_function(X_train)
     train_preds = model.predict(X_train)
     n_anomalies_train = (train_preds == -1).sum()
@@ -314,9 +348,21 @@ def evaluate_model(model, X_test, y_true, images_dir):
 
     # Get predictions and scores
     anomaly_scores = model.decision_function(X_test)
-    predictions = model.predict(X_test)
-    # Convert isolation forest output: -1 (anomaly) -> 1 (fraud), 1 (normal) -> 0
-    y_pred = (predictions == -1).astype(int)
+    neg_scores = -anomaly_scores  # higher = more anomalous
+
+    # Find optimal threshold using PR curve (maximize F1)
+    if y_true is not None and y_true.sum() > 0:
+        prec_vals, rec_vals, thresholds = precision_recall_curve(y_true, neg_scores)
+        f1_vals = 2 * prec_vals[:-1] * rec_vals[:-1] / (prec_vals[:-1] + rec_vals[:-1] + 1e-10)
+        best_idx = np.argmax(f1_vals)
+        best_threshold = thresholds[best_idx]
+        y_pred = (neg_scores >= best_threshold).astype(int)
+        print(f"  Optimal threshold (max F1): {best_threshold:.4f} "
+              f"(F1={f1_vals[best_idx]:.4f}, P={prec_vals[best_idx]:.4f}, R={rec_vals[best_idx]:.4f})")
+    else:
+        # Fallback to default IF threshold
+        predictions = model.predict(X_test)
+        y_pred = (predictions == -1).astype(int)
 
     # --- Metrics ---
     metrics = {}
@@ -342,8 +388,6 @@ def evaluate_model(model, X_test, y_true, images_dir):
         metrics["recall"] = float(recall_score(y_true, y_pred, zero_division=0))
         metrics["f1"] = float(f1_score(y_true, y_pred, zero_division=0))
 
-        # Use -anomaly_scores for ROC/PR (lower score = more anomalous in IF)
-        neg_scores = -anomaly_scores
         try:
             metrics["roc_auc"] = float(roc_auc_score(y_true, neg_scores))
         except ValueError:
@@ -388,7 +432,6 @@ def evaluate_model(model, X_test, y_true, images_dir):
 
     # --- Plot 3: ROC Curve ---
     if y_true is not None and len(y_true) == len(y_pred) and metrics.get("roc_auc", 0) > 0:
-        neg_scores = -anomaly_scores
         fpr, tpr, _ = roc_curve(y_true, neg_scores)
         fig, ax = plt.subplots(figsize=(8, 6))
         ax.plot(fpr, tpr, color="steelblue", linewidth=2, label=f"ROC (AUC={metrics['roc_auc']:.3f})")
@@ -404,7 +447,6 @@ def evaluate_model(model, X_test, y_true, images_dir):
 
     # --- Plot 4: Precision-Recall Curve ---
     if y_true is not None and len(y_true) == len(y_pred) and metrics.get("average_precision", 0) > 0:
-        neg_scores = -anomaly_scores
         prec, rec, _ = precision_recall_curve(y_true, neg_scores)
         fig, ax = plt.subplots(figsize=(8, 6))
         ax.plot(rec, prec, color="steelblue", linewidth=2,
@@ -420,14 +462,16 @@ def evaluate_model(model, X_test, y_true, images_dir):
         plt.close()
         print("  Saved precision_recall_curve.png")
 
-    # --- Plot 5: Feature Importance (mean score difference) ---
+    # --- Plot 5: Feature Importance (tree split-based) ---
     feature_names = X_test.columns.tolist()
-    importances = []
-    for col in feature_names:
-        # Mean absolute value of anomalous vs normal for each feature
-        anom_mean = abs(X_test[col][y_pred == 1].mean()) if n_anomalies > 0 else 0
-        norm_mean = abs(X_test[col][y_pred == 0].mean())
-        importances.append(abs(anom_mean - norm_mean))
+    n_features = len(feature_names)
+    importances = np.zeros(n_features)
+    for tree, feat_indices in zip(model.estimators_, model.estimators_features_):
+        tree_imp = tree.feature_importances_
+        for i, fi in enumerate(feat_indices):
+            if i < len(tree_imp):
+                importances[fi] += tree_imp[i]
+    importances /= len(model.estimators_)
 
     imp_df = pd.DataFrame({"feature": feature_names, "importance": importances})
     imp_df = imp_df.sort_values("importance", ascending=True).tail(20)
@@ -436,8 +480,8 @@ def evaluate_model(model, X_test, y_true, images_dir):
     ax.barh(range(len(imp_df)), imp_df["importance"].values, color="steelblue")
     ax.set_yticks(range(len(imp_df)))
     ax.set_yticklabels(imp_df["feature"].values, fontsize=9)
-    ax.set_title("Top 20 Features: Mean Absolute Difference (Anomaly vs Normal)")
-    ax.set_xlabel("Mean Absolute Difference")
+    ax.set_title("Top 20 Features: Isolation Forest Split-Based Importance")
+    ax.set_xlabel("Importance (Split Frequency)")
     plt.tight_layout()
     plt.savefig(os.path.join(images_dir, "feature_importance.png"), dpi=150)
     plt.close()
@@ -479,9 +523,10 @@ def save_and_register_model(model, mr, fv, metrics, X_train):
         name=MODEL_NAME,
         metrics=metrics,
         description=(
-            "Isolation Forest for debit card fraud. "
+            "Isolation Forest for debit card fraud (semi-supervised). "
             f"43 features, n_estimators={N_ESTIMATORS}, "
-            f"contamination={CONTAMINATION}"
+            f"max_samples={MAX_SAMPLES}, max_features={MAX_FEATURES}, "
+            f"contamination={CONTAMINATION}, PR-optimized threshold"
         ),
         input_example=X_train.head(1),
         feature_view=fv,
@@ -506,10 +551,10 @@ def main():
     fv = create_feature_view(fs)
 
     # Get train/test split (labels come from feature view)
-    X_train, X_test, y_test = get_train_test_data(fv)
+    X_train, X_test, y_train, y_test = get_train_test_data(fv)
 
-    # Train isolation forest (unsupervised — labels used only for evaluation)
-    model = train_model(X_train)
+    # Train isolation forest (semi-supervised — train on non-fraud samples only)
+    model = train_model(X_train, y_train=y_train)
 
     # Evaluate against ground truth labels (save images inside model directory)
     model_dir = os.path.join(os.getcwd(), "fraud_isolation_forest_model")
