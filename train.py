@@ -273,10 +273,16 @@ def train_model(X_train, y_train=None):
         X_train_aug["if_is_anomaly"] = (if_model.predict(X_train) == -1).astype(int)
         # HistGBT handles NaN natively, but not inf
         X_train_aug = X_train_aug.replace([np.inf, -np.inf], np.nan)
-        # Use sample_weight (sqrt) + class_weight for double imbalance handling
+        # Oversample fraud cases (repeat fraud rows ~10x for ~8% fraud rate)
         n_neg = (y_train == 0).sum()
         n_pos = y_train.sum()
-        sample_weight = np.where(y_train == 1, np.sqrt(n_neg / n_pos), 1.0)
+        oversample_factor = max(1, int(np.sqrt(n_neg / n_pos)))
+        fraud_mask = y_train == 1
+        X_fraud_repeated = pd.concat([X_train_aug[fraud_mask]] * oversample_factor, ignore_index=True)
+        y_fraud_repeated = np.ones(len(X_fraud_repeated), dtype=int)
+        X_oversampled = pd.concat([X_train_aug[~fraud_mask], X_fraud_repeated], ignore_index=True)
+        y_oversampled = np.concatenate([y_train[~fraud_mask], y_fraud_repeated])
+        print(f"  Oversampled: {len(X_oversampled):,} rows ({y_oversampled.mean():.2%} fraud)")
         start = time.time()
         rf_model = HistGradientBoostingClassifier(
             max_iter=500,
@@ -284,10 +290,9 @@ def train_model(X_train, y_train=None):
             learning_rate=0.03,
             min_samples_leaf=10,
             l2_regularization=0.5,
-            class_weight="balanced",
             random_state=RANDOM_STATE,
         )
-        rf_model.fit(X_train_aug, y_train, sample_weight=sample_weight)
+        rf_model.fit(X_oversampled, y_oversampled)
         rf_elapsed = time.time() - start
         print(f"  HGBT training completed in {rf_elapsed:.1f}s")
     else:
