@@ -265,10 +265,12 @@ def train_model(X_train, y_train=None):
     # Add IF anomaly score as a feature for the supervised classifier
     if_train_scores = if_model.decision_function(X_train)
 
-    # Train a lightweight supervised RF on all data (with IF score as extra feature)
+    # Train a supervised RF on all data (with IF score as extra feature)
     if y_train is not None and y_train.sum() > 0:
+        # Build augmented features: original + IF score + IF binary prediction
         X_train_aug = X_train.copy()
         X_train_aug["if_anomaly_score"] = if_train_scores
+        X_train_aug["if_is_anomaly"] = (if_model.predict(X_train) == -1).astype(int)
         # Replace inf/-inf with NaN, then fill with median (computed without inf)
         X_train_aug = X_train_aug.replace([np.inf, -np.inf], np.nan)
         X_train_aug = X_train_aug.fillna(X_train_aug.median())
@@ -314,6 +316,7 @@ def evaluate_model(model, X_test, y_true, images_dir):
     if rf_model is not None:
         X_test_aug = X_test.copy()
         X_test_aug["if_anomaly_score"] = anomaly_scores
+        X_test_aug["if_is_anomaly"] = (if_model.predict(X_test) == -1).astype(int)
         X_test_aug = X_test_aug.replace([np.inf, -np.inf], np.nan)
         X_test_aug = X_test_aug.fillna(X_test_aug.median())
         neg_scores = rf_model.predict_proba(X_test_aug)[:, 1]  # P(fraud)

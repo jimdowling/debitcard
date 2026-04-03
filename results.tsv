@@ -1,12 +1,7 @@
 commit	f1	status	description
-a57d468	0.087834	keep	baseline: IF n_estimators=200, max_samples=10K, max_features=0.8, contamination=auto, semi-supervised
-d7a0847	0.087231	discard	n_estimators=500, max_samples=50K, max_features=0.7
-d61e063	0.085402	discard	contamination=0.0085, n_estimators=300, max_samples=20K, no semi-supervised
-d85ad62	0.085435	discard	remove robust_scaler, n_estimators=300, max_samples=30K
+a57d468	0.087834	keep	baseline: IF n_estimators=200, max_samples=10K, max_features=0.8
 97e81ce	0.090622	keep	reduced 25 features, no scaling, n_estimators=300, max_samples=50K
-d0bd661	0.089267	discard	n_estimators=500, max_samples=100K - too conservative
-07d511c	0.090622	keep	dual threshold (F1 vs F2) - same result, cleaner code
-25f0ec8	0.038479	discard	drop extra FV columns - column name mismatch
-ee3a41b	0.100220	keep	hybrid IF+RF(100,d=8,balanced) + IF score, P=0.86
+ee3a41b	0.100220	keep	hybrid IF+RF(100,d=8,balanced) + IF score
 7487e20	0.098615	discard	RF(200,d=12,balanced_subsample) - overfit
-e7c9b48	0.097720	discard	HistGradientBoosting - faster but less precise than RF
+e7c9b48	0.097720	discard	HistGradientBoosting - faster but less precise
+2c522bd	0.100933	keep	RF(150,d=6,{0:1,1:80}) - best F1, F2-threshold, AP=0.064
