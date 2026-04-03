@@ -273,7 +273,7 @@ def train_model(X_train, y_train=None):
         X_train_aug["if_is_anomaly"] = (if_model.predict(X_train) == -1).astype(int)
         # HistGBT handles NaN natively, but not inf
         X_train_aug = X_train_aug.replace([np.inf, -np.inf], np.nan)
-        # Use sample_weight for class imbalance
+        # Use sample_weight (sqrt) + class_weight for double imbalance handling
         n_neg = (y_train == 0).sum()
         n_pos = y_train.sum()
         sample_weight = np.where(y_train == 1, np.sqrt(n_neg / n_pos), 1.0)
@@ -284,6 +284,7 @@ def train_model(X_train, y_train=None):
             learning_rate=0.03,
             min_samples_leaf=10,
             l2_regularization=0.5,
+            class_weight="balanced",
             random_state=RANDOM_STATE,
         )
         rf_model.fit(X_train_aug, y_train, sample_weight=sample_weight)
