@@ -58,64 +58,42 @@ MODEL_NAME = "fraud_isolation_forest"
 TEST_SIZE = 0.2
 CONTAMINATION = "auto"  # Use sklearn's auto offset; tune threshold on PR curve
 RANDOM_STATE = 42
-N_ESTIMATORS = 200
-MAX_SAMPLES = 10_000  # Samples per tree (default 256 is too small for 1M rows)
-MAX_FEATURES = 0.8    # 80% of features per tree for diversity
+N_ESTIMATORS = 300
+MAX_SAMPLES = 50_000
+MAX_FEATURES = 1.0  # Use all features (only 25 now, diversity from data sampling)
 
-# Features from fraud_derived_features (includes cross-table features now non-null)
+# Top features selected by correlation with fraud + domain relevance
 DERIVED_FEATURES = [
-    # Amount transforms
-    "trans_amt_log",
-    "amt_to_24hr_mrch_ratio",
-    "amt_to_cash_vel_ratio",
-    # Risk scores
-    "high_risk_score_flag",
+    # Highest correlated with fraud from EDA
     "risk_score_product",
-    # Verification
-    "cvv_mismatch",
-    # Channel
-    "is_ecommerce",
-    "is_contactless_or_token",
-    # Age/distance buckets
-    "acct_age_bucket",
-    "plastic_age_bucket",
-    "travel_distance_bucket",
-    # Flags
-    "is_queued",
-    "is_domestic",
-    # Time
-    "hour_of_day",
-    "day_of_week",
-    "is_night_txn",
-    # Velocity/burst
+    "high_risk_score_flag",
+    "curr_spend_ratio",
+    "wkly_sig_trans_spnd_ratio",
+    "wkly_sig_trans_amt",
+    # Velocity features (detect velocity spikes, card testing)
     "txn_count_1hr",
     "txn_count_6hr",
     "amt_stddev_24hr",
     "unique_merchants_24hr",
-    "max_amt_ratio_24hr",
-    # Amount deviation
+    # Amount features (detect amount anomalies)
+    "trans_amt_log",
+    "amt_to_24hr_mrch_ratio",
     "amt_zscore_vs_card",
-    "amt_pctile_vs_mcc",
-    # Geographic/channel anomaly
+    "max_amt_ratio_24hr",
+    # Geographic anomaly
     "distinct_auth_regions_7d",
     "channel_switch_flag",
-    "new_merchant_flag",
-    # Time-based anomaly
+    # Time anomaly
     "time_since_last_txn_minutes",
     "txn_hour_deviation",
-    # Cross-account interactions
-    "acct_age_x_amt",
-    "plastic_age_x_travel",
-    "risk_velocity_interaction",
-    # Network/device
+    "is_night_txn",
+    # Decline patterns
     "declined_then_approved_flag",
-    # Cross-table features (now non-null after join key fix)
-    "curr_spend_ratio",
-    "wkly_sig_trans_amt",
-    "wkly_sig_trans_spnd_ratio",
-    "dispute_per_device",
-    "queued_to_total_ratio",
+    "cvv_mismatch",
+    # Device/token anomaly
     "devices_per_card_ratio",
+    "queued_to_total_ratio",
+    "is_queued",
 ]
 
 # Label column from fraud_derived_features
@@ -125,48 +103,20 @@ LABEL_FEATURE = "final_fraud_flag"
 TRANS_FEATURES = [
     "vaa_adv_auth_risk_scr",
     "trans_curr_frd_falcon_scr",
-    "trans_auth_ntwrk_id",
-    "mrch_ind_clsfcn_code",
-    "v24_hr_trans_cnt",
 ]
 
-# Continuous features to scale with robust_scaler
-CONTINUOUS_FEATURES = [
-    "trans_amt_log",
-    "amt_to_24hr_mrch_ratio",
-    "amt_to_cash_vel_ratio",
-    "risk_score_product",
-    "amt_stddev_24hr",
-    "max_amt_ratio_24hr",
-    "amt_pctile_vs_mcc",
-    "time_since_last_txn_minutes",
-    "txn_hour_deviation",
-    "acct_age_x_amt",
-    "vaa_adv_auth_risk_scr",
-    "trans_curr_frd_falcon_scr",
-    "txn_count_1hr",
-    "txn_count_6hr",
-    "unique_merchants_24hr",
-    "v24_hr_trans_cnt",
-    "curr_spend_ratio",
-    "wkly_sig_trans_amt",
-    "wkly_sig_trans_spnd_ratio",
-    "dispute_per_device",
-    "queued_to_total_ratio",
-    "devices_per_card_ratio",
-]
+# No scaling needed for Isolation Forest (tree-based)
+CONTINUOUS_FEATURES = []
 
 # Categorical features to label-encode
-CATEGORICAL_FEATURES = [
-    "trans_auth_ntwrk_id",
-    "mrch_ind_clsfcn_code",
-]
+CATEGORICAL_FEATURES = []
 
-# Features with missing values to impute
+# Features with missing values to impute (post-split with median)
 IMPUTE_FEATURES = [
     "amt_zscore_vs_card",
     "wkly_sig_trans_amt",
     "wkly_sig_trans_spnd_ratio",
+    "time_since_last_txn_minutes",
 ]
 
 
@@ -203,26 +153,15 @@ def create_feature_view(fs):
         on=["trans_id"],
     )
 
-    # Build transformation functions (imputation handled post-split with median fill)
+    # No transformations needed: IF is tree-based, no scaling required.
+    # Imputation done post-split with median fill.
     transformation_functions = []
-
-    # Scale continuous features
-    for feat in CONTINUOUS_FEATURES:
-        transformation_functions.append(robust_scaler(feat))
-
-    # Encode categorical features
     for feat in CATEGORICAL_FEATURES:
         transformation_functions.append(label_encoder(feat))
 
     total_features = len(DERIVED_FEATURES) + len(TRANS_FEATURES)
-    print(f"  Features from fraud_derived_features: {len(DERIVED_FEATURES)}")
-    print(f"  Features from trans_crd_authrztn: {len(TRANS_FEATURES)}")
+    print(f"  Features: {total_features} ({len(DERIVED_FEATURES)} derived + {len(TRANS_FEATURES)} raw)")
     print(f"  Label: {LABEL_FEATURE}")
-    print(f"  Total model features: {total_features}")
-    print(f"  Transformations: {len(transformation_functions)}")
-    print(f"    - robust_scaler: {len(CONTINUOUS_FEATURES)} features")
-    print(f"    - label_encoder: {len(CATEGORICAL_FEATURES)} features")
-    print(f"    - median imputation (post-split): {len(IMPUTE_FEATURES)} features")
 
     fv = fs.get_or_create_feature_view(
         name=FEATURE_VIEW_NAME,
