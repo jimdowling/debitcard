@@ -265,26 +265,30 @@ def train_model(X_train, y_train=None):
     # Add IF anomaly score as a feature for the supervised classifier
     if_train_scores = if_model.decision_function(X_train)
 
-    # Train a supervised RF on all data (with IF score as extra feature)
+    # Train a supervised classifier on all data (with IF score as extra feature)
     if y_train is not None and y_train.sum() > 0:
-        # Build augmented features: original + IF score + IF binary prediction
+        from sklearn.ensemble import HistGradientBoostingClassifier
         X_train_aug = X_train.copy()
         X_train_aug["if_anomaly_score"] = if_train_scores
         X_train_aug["if_is_anomaly"] = (if_model.predict(X_train) == -1).astype(int)
-        # Replace inf/-inf with NaN, then fill with median (computed without inf)
+        # HistGBT handles NaN natively, but not inf
         X_train_aug = X_train_aug.replace([np.inf, -np.inf], np.nan)
-        X_train_aug = X_train_aug.fillna(X_train_aug.median())
+        # Use sample_weight for class imbalance
+        n_neg = (y_train == 0).sum()
+        n_pos = y_train.sum()
+        sample_weight = np.where(y_train == 1, n_neg / n_pos, 1.0)
         start = time.time()
-        rf_model = RandomForestClassifier(
-            n_estimators=150,
-            max_depth=6,
-            class_weight={0: 1, 1: 80},
+        rf_model = HistGradientBoostingClassifier(
+            max_iter=300,
+            max_depth=5,
+            learning_rate=0.05,
+            min_samples_leaf=20,
+            l2_regularization=1.0,
             random_state=RANDOM_STATE,
-            n_jobs=-1,
         )
-        rf_model.fit(X_train_aug, y_train)
+        rf_model.fit(X_train_aug, y_train, sample_weight=sample_weight)
         rf_elapsed = time.time() - start
-        print(f"  RF training completed in {rf_elapsed:.1f}s")
+        print(f"  HGBT training completed in {rf_elapsed:.1f}s")
     else:
         rf_model = None
 
@@ -318,7 +322,6 @@ def evaluate_model(model, X_test, y_true, images_dir):
         X_test_aug["if_anomaly_score"] = anomaly_scores
         X_test_aug["if_is_anomaly"] = (if_model.predict(X_test) == -1).astype(int)
         X_test_aug = X_test_aug.replace([np.inf, -np.inf], np.nan)
-        X_test_aug = X_test_aug.fillna(X_test_aug.median())
         neg_scores = rf_model.predict_proba(X_test_aug)[:, 1]  # P(fraud)
         print(f"  Using hybrid RF+IF scores")
     else:
