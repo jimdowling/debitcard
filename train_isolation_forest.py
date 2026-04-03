@@ -274,9 +274,9 @@ def train_model(X_train, y_train=None):
         X_train_aug = X_train_aug.fillna(X_train_aug.median())
         start = time.time()
         rf_model = RandomForestClassifier(
-            n_estimators=100,
-            max_depth=8,
-            class_weight="balanced",
+            n_estimators=150,
+            max_depth=6,
+            class_weight={0: 1, 1: 80},
             random_state=RANDOM_STATE,
             n_jobs=-1,
         )
