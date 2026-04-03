@@ -1,7 +1,8 @@
 commit	f1	status	description
-a57d468	0.087834	keep	baseline: IF n_estimators=200, max_samples=10K, max_features=0.8
-97e81ce	0.090622	keep	reduced 25 features, no scaling, n_estimators=300, max_samples=50K
-ee3a41b	0.100220	keep	hybrid IF+RF(100,d=8,balanced) + IF score
-7487e20	0.098615	discard	RF(200,d=12,balanced_subsample) - overfit
-e7c9b48	0.097720	discard	HistGradientBoosting - faster but less precise
-2c522bd	0.100933	keep	RF(150,d=6,{0:1,1:80}) - best F1, F2-threshold, AP=0.064
+a57d468	0.087834	keep	baseline: IF only
+97e81ce	0.090622	keep	reduced 25 features, no scaling
+ee3a41b	0.100220	keep	hybrid IF+RF(100,d=8,balanced)
+2c522bd	0.100933	keep	RF(150,d=6,{0:1,1:80}), F2-threshold
+c5d4544	0.101545	keep	BEST: IF+RF with IF binary pred, P=0.90, R=0.054
+91c79f5	0.101545	discard	RF(200,d=7,{0:1,1:120}) - same, slower
+90bd05d	0.100656	discard	IF ensemble (3 models) + RF - more complex, no improvement
