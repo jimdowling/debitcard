@@ -1,7 +1,9 @@
 commit	f1	status	description
 a57d468	0.087834	keep	baseline: IF n_estimators=200, max_samples=10K, max_features=0.8, contamination=auto, semi-supervised
 d7a0847	0.087231	discard	n_estimators=500, max_samples=50K, max_features=0.7
-d61e063	0.085402	discard	contamination=0.0085, n_estimators=300, max_samples=20K, drop dispute_per_device, no semi-supervised
+d61e063	0.085402	discard	contamination=0.0085, n_estimators=300, max_samples=20K, no semi-supervised
 d85ad62	0.085435	discard	remove robust_scaler, n_estimators=300, max_samples=30K
 97e81ce	0.090622	keep	reduced 25 features, no scaling, n_estimators=300, max_samples=50K
 d0bd661	0.089267	discard	n_estimators=500, max_samples=100K - too conservative
+07d511c	0.090622	keep	dual threshold (F1 vs F2) - same result, cleaner code
+25f0ec8	0.038479	discard	drop extra FV columns - column name mismatch, only 8 features survived

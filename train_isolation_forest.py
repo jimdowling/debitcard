@@ -26,7 +26,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
 
-from sklearn.ensemble import IsolationForest
+from sklearn.ensemble import IsolationForest, GradientBoostingClassifier, RandomForestClassifier
 from sklearn.metrics import (
     classification_report,
     confusion_matrix,
@@ -236,25 +236,20 @@ def get_train_test_data(fv):
 # ---------------------------------------------------------------------------
 
 def train_model(X_train, y_train=None):
-    print("\nStep 4: Training Isolation Forest...")
-    print(f"  n_estimators={N_ESTIMATORS}, contamination={CONTAMINATION}, "
+    print("\nStep 4: Training hybrid model (IF + supervised RF)...")
+    print(f"  IF: n_estimators={N_ESTIMATORS}, contamination={CONTAMINATION}, "
           f"max_samples={MAX_SAMPLES}, max_features={MAX_FEATURES}")
 
-    # Semi-supervised: train only on non-fraud samples if labels available
-    if y_train is not None:
-        n_fraud_in_train = y_train.sum()
-        if n_fraud_in_train > 0:
-            clean_mask = y_train == 0
-            X_fit = X_train[clean_mask]
-            print(f"  Semi-supervised: training on {len(X_fit):,} non-fraud samples "
-                  f"(excluded {n_fraud_in_train:,} known fraud)")
-        else:
-            X_fit = X_train
+    # Train IF on non-fraud samples (semi-supervised)
+    if y_train is not None and y_train.sum() > 0:
+        clean_mask = y_train == 0
+        X_fit = X_train[clean_mask]
+        print(f"  IF semi-supervised: training on {len(X_fit):,} non-fraud samples")
     else:
         X_fit = X_train
 
     start = time.time()
-    model = IsolationForest(
+    if_model = IsolationForest(
         n_estimators=N_ESTIMATORS,
         contamination=CONTAMINATION,
         max_samples=min(MAX_SAMPLES, len(X_fit)),
@@ -263,16 +258,40 @@ def train_model(X_train, y_train=None):
         n_jobs=-1,
         verbose=0,
     )
-    model.fit(X_fit)
+    if_model.fit(X_fit)
+    if_elapsed = time.time() - start
+    print(f"  IF training completed in {if_elapsed:.1f}s")
 
-    elapsed = time.time() - start
-    print(f"  Training completed in {elapsed:.1f}s")
+    # Add IF anomaly score as a feature for the supervised classifier
+    if_train_scores = if_model.decision_function(X_train)
 
-    # Score on full training data
-    train_scores = model.decision_function(X_train)
-    train_preds = model.predict(X_train)
+    # Train a lightweight supervised RF on all data (with IF score as extra feature)
+    if y_train is not None and y_train.sum() > 0:
+        X_train_aug = X_train.copy()
+        X_train_aug["if_anomaly_score"] = if_train_scores
+        # Replace inf/-inf with NaN, then fill with median (computed without inf)
+        X_train_aug = X_train_aug.replace([np.inf, -np.inf], np.nan)
+        X_train_aug = X_train_aug.fillna(X_train_aug.median())
+        start = time.time()
+        rf_model = RandomForestClassifier(
+            n_estimators=100,
+            max_depth=8,
+            class_weight="balanced",
+            random_state=RANDOM_STATE,
+            n_jobs=-1,
+        )
+        rf_model.fit(X_train_aug, y_train)
+        rf_elapsed = time.time() - start
+        print(f"  RF training completed in {rf_elapsed:.1f}s")
+    else:
+        rf_model = None
+
+    # Package both models
+    model = {"if_model": if_model, "rf_model": rf_model}
+
+    train_preds = if_model.predict(X_train)
     n_anomalies_train = (train_preds == -1).sum()
-    print(f"  Training anomalies detected: {n_anomalies_train} ({n_anomalies_train / len(X_train):.4%})")
+    print(f"  IF anomalies on train: {n_anomalies_train} ({n_anomalies_train / len(X_train):.4%})")
 
     return model
 
@@ -285,9 +304,22 @@ def evaluate_model(model, X_test, y_true, images_dir):
     print("\nStep 5: Evaluating model...")
     os.makedirs(images_dir, exist_ok=True)
 
-    # Get predictions and scores
-    anomaly_scores = model.decision_function(X_test)
-    neg_scores = -anomaly_scores  # higher = more anomalous
+    if_model = model["if_model"] if isinstance(model, dict) else model
+    rf_model = model.get("rf_model") if isinstance(model, dict) else None
+
+    # Get IF anomaly scores
+    anomaly_scores = if_model.decision_function(X_test)
+
+    # Use RF probability as primary score if available
+    if rf_model is not None:
+        X_test_aug = X_test.copy()
+        X_test_aug["if_anomaly_score"] = anomaly_scores
+        X_test_aug = X_test_aug.replace([np.inf, -np.inf], np.nan)
+        X_test_aug = X_test_aug.fillna(X_test_aug.median())
+        neg_scores = rf_model.predict_proba(X_test_aug)[:, 1]  # P(fraud)
+        print(f"  Using hybrid RF+IF scores")
+    else:
+        neg_scores = -anomaly_scores
 
     # Find optimal threshold using PR curve (maximize F1)
     if y_true is not None and y_true.sum() > 0:
@@ -362,7 +394,7 @@ def evaluate_model(model, X_test, y_true, images_dir):
     fig, ax = plt.subplots(figsize=(10, 5))
     ax.hist(anomaly_scores[y_pred == 0], bins=80, alpha=0.7, label="Normal", color="steelblue", density=True)
     ax.hist(anomaly_scores[y_pred == 1], bins=80, alpha=0.7, label="Anomaly", color="salmon", density=True)
-    ax.axvline(model.offset_, color="red", linestyle="--", linewidth=1.5, label=f"Threshold ({model.offset_:.3f})")
+    ax.axvline(if_model.offset_, color="red", linestyle="--", linewidth=1.5, label=f"Threshold ({if_model.offset_:.3f})")
     ax.set_title("Isolation Forest Anomaly Score Distribution")
     ax.set_xlabel("Anomaly Score (higher = more normal)")
     ax.set_ylabel("Density")
@@ -422,12 +454,12 @@ def evaluate_model(model, X_test, y_true, images_dir):
     feature_names = X_test.columns.tolist()
     n_features = len(feature_names)
     importances = np.zeros(n_features)
-    for tree, feat_indices in zip(model.estimators_, model.estimators_features_):
+    for tree, feat_indices in zip(if_model.estimators_, if_model.estimators_features_):
         tree_imp = tree.feature_importances_
         for i, fi in enumerate(feat_indices):
             if i < len(tree_imp):
                 importances[fi] += tree_imp[i]
-    importances /= len(model.estimators_)
+    importances /= len(if_model.estimators_)
 
     imp_df = pd.DataFrame({"feature": feature_names, "importance": importances})
     imp_df = imp_df.sort_values("importance", ascending=True).tail(20)
