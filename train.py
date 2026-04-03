@@ -279,11 +279,11 @@ def train_model(X_train, y_train=None):
         sample_weight = np.where(y_train == 1, n_neg / n_pos, 1.0)
         start = time.time()
         rf_model = HistGradientBoostingClassifier(
-            max_iter=300,
-            max_depth=5,
-            learning_rate=0.05,
-            min_samples_leaf=20,
-            l2_regularization=1.0,
+            max_iter=500,
+            max_depth=7,
+            learning_rate=0.03,
+            min_samples_leaf=10,
+            l2_regularization=0.5,
             random_state=RANDOM_STATE,
         )
         rf_model.fit(X_train_aug, y_train, sample_weight=sample_weight)

@@ -1,3 +1,4 @@
 commit	f1	status	description
 9027261	0.083521	keep	baseline: hybrid IF+RF on 2M data
 37138d6	0.083189	discard	RF(200,d=10,leaf=5,{0:1,1:120}), IF max_samples=100K - slower, no better
+25169af	0.088090	keep	HistGBT(300,d=5,lr=0.05,l2=1.0) replaces RF - 15x faster, P=0.94
