@@ -68,12 +68,59 @@ def _trans_generator(n):
 **After regenerating**: Delete all FGs, feature views, and models first. Wait for
 materialization jobs before running `compute_derived_features.py`.
 
+### Fraud Signal Strength (2026-04-05 update)
+
+**Problem**: Synthetic fraud patterns had max correlation of 0.025 with the fraud label.
+The IF couldn't detect fraud because fraud transactions didn't look like outliers — legit
+baselines were too spread out (e.g., risk scores beta(2,8)*999 reaching 500+), and fraud
+overlays only touched 2-3 features per scheme.
+
+**Fix** (two-pronged approach in `generate_synth_data.py`):
+
+1. **Tightened legit baselines** — all distributions narrowed so the "normal" population
+   is concentrated:
+   - Risk scores: `beta(1.2, 20)` → 95%+ below 150 (was `beta(2,8)` reaching 500+)
+   - CVV match: 92-93% "M" (was 70-75%)
+   - Queue flag: 1% "Y" (was 5%)
+   - Velocity: Poisson(2) 24hr count (was Poisson(5))
+   - Decision: 95% "A" (was 85%)
+   - Travel distance: exponential(10), capped at 200mi (was exp(30), cap 5000)
+   - E-commerce: 80% blank/in-person (was 90% e-commerce)
+   - Amounts: lognormal(3.5, 0.8) capped at $2000 (was sigma=1.2, cap $10000)
+   - Account/card age: skewed toward mature (min 180d account, min 30d plastic)
+   - Fraud indicators: zero baseline (was random 0.5-0.8% positive)
+
+2. **Universal fraud signature** (`_apply_universal_fraud_signature`): After all
+   per-scheme overlays, every fraud transaction gets defaults (if not already set
+   by the scheme) for:
+   - Risk scores: 500-950 (both VAA and Falcon)
+   - CVV mismatch: 70% chance of "N"
+   - Queue flag: 80% chance of "Y"
+   - E-commerce code: 60% chance set
+   - Entry mode: 50% "09" (e-com), 25% "80"/"81" (token)
+   - Travel distance: 200-3000 miles
+   - Cash velocity: $500-$5000
+   - Transaction amount: lognormal(6.0, 1.0) (~$400 median)
+   - 24hr velocity: 8-25 transactions
+   - Sig queued counts: 3-12 (6hr), 5-20 (24hr)
+   - Spend ratio: 4.0-15.0x
+   - Token/device counts: 4-15 per card, 8-30 total
+   - Declined amounts: lognormal(5, 1)
+
+3. **Stronger per-scheme overlays**: scheme-specific values pushed further into
+   outlier territory (e.g., velocity spike: 20-50 txns instead of 10-20; falcon
+   scores 800-999 instead of 400-800; spend ratios 6-20x instead of 3-8x).
+
+**Expected impact**: Fraud transactions now differ from legit by 5-50x on multiple
+features simultaneously, creating strong multi-dimensional outliers for IF detection.
+Expected correlations: 0.10-0.30+ (was max 0.025).
+
 ---
 
 
 # Training Pipeline
 
-## 2.  EDA (Exploratory Data Analysis)
+## 1.  EDA (Exploratory Data Analysis)
 
 **Notebook**: `eda.ipynb` (executed output: `eda_output.ipynb`)
 
@@ -99,6 +146,10 @@ python3 -m papermill eda.ipynb eda_output.ipynb --no-progress-bar
 - `amt_zscore_vs_card` has 0.6% NULL
 - All other features are 0% NULL after join key fix
 - 38 numeric features available from `fraud_derived_features`
+- **NOTE**: EDA findings above are from the pre-signal-strength-fix data.
+  After regenerating with the updated `generate_synth_data.py`, correlations
+  should be 0.10-0.30+ and distributions will show clear fraud/legit separation.
+  Re-run EDA after regeneration.
 
 **Write findings to Excel**:
 ```python
@@ -114,7 +165,7 @@ wb.save("1.1.2 FTI Pipeline Agent Demo (1).xlsx")
 ---
 
 
-## 3. Feature View Creation
+## 2. Feature View Creation
 
 **Script**: `train_isolation_forest.py` (Step 2)
 
@@ -146,7 +197,7 @@ fv = fs.get_or_create_feature_view(
 
 ---
 
-## 4. Feature Transformations
+## 3. Feature Transformations
 
 **Built-in transformations from `hsfs.builtin_transformations`**:
 
@@ -164,7 +215,7 @@ fv = fs.get_or_create_feature_view(
 
 ---
 
-## 5. Train/Test Split
+## 4. Train/Test Split
 
 **Hopsworks API pattern**:
 ```python
@@ -181,7 +232,7 @@ X_train, X_test, y_train, y_test = fv.train_test_split(
 
 ---
 
-## 6. Train Isolation Forest
+## 5. Train Isolation Forest
 
 ```python
 from sklearn.ensemble import IsolationForest
@@ -203,7 +254,7 @@ model.fit(X_train)  # unsupervised — labels NOT used for training
 
 ---
 
-## 7. Evaluation
+## 6. Evaluation
 
 **Ground truth**: `final_fraud_flag` from the feature view's train/test split.
 
@@ -221,7 +272,7 @@ model.fit(X_train)  # unsupervised — labels NOT used for training
 
 ---
 
-## 8. Model Registration
+## 7. Model Registration
 
 ```python
 import joblib

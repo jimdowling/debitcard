@@ -15,12 +15,24 @@ Usage:
 """
 
 import argparse
+import gc
 import time
 
 import polars as pl
 
 import hopsworks
 from hsfs.feature import Feature
+
+
+def _mem_mb():
+    """Current RSS in MB."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -146,28 +158,32 @@ def compute_fraud_derived_features(
     print("  Computing fraud_derived_features...")
 
     # ---- Step 1: Self-referential features on transaction table ----
-    print("    Step 1: Transaction self-referential features...")
+    print(f"    Step 1: Transaction self-referential features... (RSS: {_mem_mb()} MB)")
     trans = trans_df.sort("crd_num", "trans_dt")
 
     # --- Rolling window features ---
-    print("      Rolling windows (1h, 6h, 24h, 7d)...")
+    # Use a minimal DataFrame for rolling ops to reduce memory ~5x
+    print("      Building rolling base (minimal columns)...")
+    rolling_base = trans.select([
+        "crd_num", "trans_dt", "trans_id", "trans_amt", "trans_mrch_nm", "auth_rgn_id"
+    ])
 
-    # 1-hour window: transaction count per card
-    r = trans.rolling(index_column="trans_dt", period="1h", by="crd_num").agg(
+    print("      Rolling window: 1h...")
+    r = rolling_base.rolling(index_column="trans_dt", period="1h", by="crd_num").agg(
         pl.col("trans_id").count().alias("txn_count_1hr"),
     )
     trans = trans.with_columns(r.get_column("txn_count_1hr").cast(pl.Int32))
-    del r
+    del r; gc.collect()
 
-    # 6-hour window: transaction count per card
-    r = trans.rolling(index_column="trans_dt", period="6h", by="crd_num").agg(
+    print("      Rolling window: 6h...")
+    r = rolling_base.rolling(index_column="trans_dt", period="6h", by="crd_num").agg(
         pl.col("trans_id").count().alias("txn_count_6hr"),
     )
     trans = trans.with_columns(r.get_column("txn_count_6hr").cast(pl.Int32))
-    del r
+    del r; gc.collect()
 
-    # 24-hour window: amount stddev, unique merchants, max amount
-    r = trans.rolling(index_column="trans_dt", period="24h", by="crd_num").agg([
+    print("      Rolling window: 24h...")
+    r = rolling_base.rolling(index_column="trans_dt", period="24h", by="crd_num").agg([
         pl.col("trans_amt").std().alias("amt_stddev_24hr"),
         pl.col("trans_mrch_nm").n_unique().alias("unique_merchants_24hr"),
         pl.col("trans_amt").max().alias("_max_amt_24hr"),
@@ -177,19 +193,20 @@ def compute_fraud_derived_features(
         r.get_column("unique_merchants_24hr").cast(pl.Int32),
         r.get_column("_max_amt_24hr"),
     ])
-    del r
+    del r; gc.collect()
 
     # max_amt_ratio: this txn amount / max amount in 24hr window
     trans = trans.with_columns(
         (pl.col("trans_amt") / (pl.col("_max_amt_24hr") + 1e-10)).alias("max_amt_ratio_24hr")
     ).drop("_max_amt_24hr")
 
-    # 7-day window: distinct authorization regions per card
-    r = trans.rolling(index_column="trans_dt", period="7d", by="crd_num").agg(
+    print("      Rolling window: 7d...")
+    r = rolling_base.rolling(index_column="trans_dt", period="7d", by="crd_num").agg(
         pl.col("auth_rgn_id").n_unique().alias("distinct_auth_regions_7d"),
     )
     trans = trans.with_columns(r.get_column("distinct_auth_regions_7d").cast(pl.Int32))
-    del r
+    del r, rolling_base; gc.collect()
+    print(f"      Rolling windows done. (RSS: {_mem_mb()} MB)")
 
     # --- Shift-based features (previous transaction on same card) ---
     print("      Shift-based features (previous txn on same card)...")
@@ -244,7 +261,7 @@ def compute_fraud_derived_features(
     ])
 
     # ---- Step 2: Join with other source tables ----
-    print("    Step 2: Joining source tables...")
+    print(f"    Step 2: Joining source tables... (RSS: {_mem_mb()} MB)")
     sig_cols = [
         "crd_num", "trans_dt",
         "v6_hr_queued_trans_cnt", "v24_hr_queued_trans_cnt",
@@ -264,6 +281,8 @@ def compute_fraud_derived_features(
         dly_sorted, left_on="trans_date", right_on="aggr_dt",
         by="crd_num", strategy="backward",
     )
+    del joined, dly_sorted; gc.collect()
+    print(f"      Joins done. (RSS: {_mem_mb()} MB)")
 
     # ---- Step 3: Spreadsheet derived features ----
     print("    Step 3: Spreadsheet derived features...")
@@ -504,7 +523,7 @@ FRAUD_DERIVED_FEATURES_CONFIG = {
 # Hopsworks insertion (with provenance via parents)
 # ---------------------------------------------------------------------------
 
-BATCH_SIZE = 250_000
+BATCH_SIZE = 500_000
 
 
 def create_and_insert_fg(fs, name: str, df: pl.DataFrame, config: dict,
@@ -519,8 +538,7 @@ def create_and_insert_fg(fs, name: str, df: pl.DataFrame, config: dict,
         primary_key=config["primary_key"],
         event_time=config["event_time"],
         features=config["features"],
-        online_enabled=True,
-        stream=True,
+        online_enabled=False,
     )
     if parents:
         kwargs["parents"] = parents
@@ -535,25 +553,24 @@ def create_and_insert_fg(fs, name: str, df: pl.DataFrame, config: dict,
     rows_inserted = 0
 
     for i in range(num_batches):
+        # Refresh token every 10 batches to prevent expiry on large runs
+        if i > 0 and i % 10 == 0:
+            print(f"    Refreshing Hopsworks connection (batch {i})...")
+            project = hopsworks.login()
+            fs_new = project.get_feature_store()
+            fg = fs_new.get_or_create_feature_group(**kwargs)
+
         batch_start = i * BATCH_SIZE
         batch_end = min(batch_start + BATCH_SIZE, total_rows)
         batch_df = df.slice(batch_start, batch_end - batch_start)
         print(f"    Batch {i + 1}/{num_batches}: inserting {len(batch_df):,} rows...")
-        fg.multi_part_insert(batch_df)
+        fg.insert(batch_df, write_options={"wait_for_job": True})
         rows_inserted += len(batch_df)
-
-    print(f"  Finalizing multi-part insert for '{name}'...")
-    fg.finalize_multi_part_insert()
+        del batch_df
+        gc.collect()
 
     elapsed = time.time() - start
     print(f"  Inserted {rows_inserted:,} rows in {elapsed:.1f}s ({rows_inserted / elapsed:.0f} rows/s)")
-
-    print(f"  Triggering offline materialization for '{name}'...")
-    try:
-        fg.materialization_job.run(await_termination=False)
-        print(f"  Materialization job launched for '{name}'")
-    except Exception as e:
-        print(f"  Warning: Could not start materialization job: {e}")
 
     return fg
 
@@ -609,6 +626,10 @@ def main():
         acct_df=dfs["acct_ttl_tax_cert"],
         acct_risk_df=acct_risk_df,
     )
+
+    # Free source DataFrames to reclaim memory before insertion
+    del dfs; gc.collect()
+    print(f"  Source DataFrames freed. (RSS: {_mem_mb()} MB)")
 
     if args.dry_run:
         print("\n--dry-run: skipping Hopsworks insertion.")
