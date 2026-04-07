@@ -17,6 +17,9 @@ import hopsworks
 APP_NAME = "fraud_scoring_dashboard"
 # Path within HopsFS — the project directory where the files already live
 APP_PATH = "Users/meb10000/debitcard/app.py"
+REQUIREMENTS_PATH = "Users/meb10000/debitcard/app-requirements.txt"
+ENV_NAME = "debit"
+BASE_ENV_NAME = "python-app-pipeline"
 
 
 def main():
@@ -49,11 +52,29 @@ def main():
             print(f"App '{APP_NAME}' not found.")
         return
 
+    # Set up the 'debit' environment (clone from python-app-pipeline if needed)
+    env_api = project.get_environment_api()
+    env = env_api.get_environment(ENV_NAME)
+    if env is None:
+        print(f"Cloning '{BASE_ENV_NAME}' as '{ENV_NAME}'...")
+        env = env_api.create_environment(
+            ENV_NAME,
+            description="Cloned from python-app-pipeline for fraud scoring dashboard",
+            base_environment_name=BASE_ENV_NAME,
+        )
+        print(f"  Environment '{ENV_NAME}' created.")
+        print("Installing requirements...")
+        env.install_requirements(REQUIREMENTS_PATH)
+        print("  Requirements installed.")
+    else:
+        print(f"Environment '{ENV_NAME}' already exists, skipping requirements install.")
+
     # Create and run app — reference app.py in its current location
     print(f"Creating app '{APP_NAME}'...")
     app = apps.create_app(
         name=APP_NAME,
         app_path=APP_PATH,
+        environment=ENV_NAME,
         memory=2048,
         cores=1.0,
     )
