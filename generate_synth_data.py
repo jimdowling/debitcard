@@ -41,7 +41,7 @@ from synth_utils import (
 # Configuration
 # ---------------------------------------------------------------------------
 
-DEFAULT_TRANS_ROWS = 10_000_000
+DEFAULT_TRANS_ROWS = 1_000_000
 DEFAULT_BATCH_SIZE = 500_000
 
 ALL_TABLES = [
@@ -262,9 +262,9 @@ def main():
     row_counts = {
         "trans_crd_authrztn": trans_rows,
         "trans_card_authrzn_sig_tran_aggr": trans_rows,
-        "dbt_crd_trans_dly_aggr_crd": max(1000, trans_rows // 10),
-        "acct_ttl_tax_cert": max(500, trans_rows // 20),
-        "debit": max(5000, trans_rows // 2),
+        "dbt_crd_trans_dly_aggr_crd": max(200, trans_rows // 50),
+        "acct_ttl_tax_cert": max(100, trans_rows // 100),
+        "debit": max(1000, trans_rows // 10),
     }
 
     print("=" * 60)
@@ -292,8 +292,8 @@ def main():
 
     # Generate shared entity pools
     print(f"Generating shared entity pools... (RSS: {_mem_mb()} MB)")
-    n_cards = max(50_000, trans_rows // 20)
-    n_accts = max(50_000, trans_rows // 20)
+    n_cards = max(10_000, trans_rows // 100)
+    n_accts = max(10_000, trans_rows // 100)
     card_pool = generate_card_pool(n_cards, rng)
     acct_pool = generate_acct_pool(n_accts, rng)
     merchant_names = generate_merchant_names(5_000, rng)
