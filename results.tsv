@@ -1,6 +1,1 @@
 commit	f1	status	description
-9027261	0.083521	keep	baseline: hybrid IF+RF on 2M data
-0907e70	0.092135	keep	HGBT+class_weight=balanced+sqrt weight BEST (+10.3%)
-6b3aebd	0.084620	discard	max_leaf_nodes=50 too restrictive
-6560dfe	0.075700	discard	HGBT(800,d=5) shallower worse
-a2653a1	0.087108	discard	class_weight only no sample_weight
