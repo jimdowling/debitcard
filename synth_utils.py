@@ -206,9 +206,18 @@ def power_law_indices(rng: np.random.Generator, pool_size: int, n: int, alpha: f
 # ---------------------------------------------------------------------------
 
 def _make_empty_overlay(n: int) -> dict:
-    """Create an empty fraud overlay dict with arrays of length n."""
+    """Create an empty fraud overlay dict with arrays of length n.
+
+    Two boolean masks govern behavior:
+      is_fraud: drives the label (apprd_frd_ind / dcln_frd_ind in the sig FG).
+      signal_mask: drives whether feature overrides are applied. By default
+        signal_mask == is_fraud, but the noise-injection step rewrites it so
+        some fraud rows are "stealth" (label only, no overrides) and some legit
+        rows are "hard negatives" (overrides applied, label stays 0).
+    """
     return {
         "is_fraud": np.zeros(n, dtype=bool),
+        "signal_mask": np.zeros(n, dtype=bool),
         "scheme": np.full(n, "", dtype="U30"),
         "trans_amt": np.full(n, np.nan),
         "vaa_score": np.full(n, np.nan),
@@ -446,12 +455,15 @@ def _apply_universal_fraud_signature(overlay: dict, rng: np.random.Generator):
     The magnitudes are also closer to the legit distribution to reduce trivial
     separability.
     """
-    fm = overlay["is_fraud"]
+    # Universal signature operates on signal_mask, which excludes stealth fraud
+    # (label-only rows) and includes hard negatives (legit rows with anomalous
+    # features but no fraud label).
+    fm = overlay["signal_mask"] if overlay["signal_mask"].any() else overlay["is_fraud"]
     n_fraud = fm.sum()
     if n_fraud == 0:
         return
 
-    p_apply = 0.40  # only ~40% of fraud rows get any given override (was ~100%)
+    p_apply = 0.25  # only ~25% of signal rows get any given override (was ~40%)
 
     def _stealth_mask(base_mask: np.ndarray) -> np.ndarray:
         if not base_mask.any():
@@ -573,7 +585,19 @@ def generate_fraud_plan(
     card_pool: np.ndarray,
     rng: np.random.Generator,
     fraud_rate: float = 0.025,
+    signal_dropout: float = 0.35,
+    hard_negative_rate: float = 0.012,
 ) -> dict:
+    """Generate fraud overlay plan with label noise.
+
+    Args:
+        signal_dropout: Fraction of fraud rows that get NO scheme overlay applied
+            (only universal signature attempts, which themselves are stealth). These
+            fraud rows look like legit on most features — sophisticated fraud.
+        hard_negative_rate: Fraction of legit rows that get a fraud-like overlay
+            applied without setting is_fraud=True. These look anomalous but are not
+            labeled fraud — confounders that should depress precision.
+    """
     """Generate a fraud overlay plan that assigns realistic fraud schemes to cards."""
     n = len(shared_crd_nums)
     overlay = _make_empty_overlay(n)
@@ -635,10 +659,39 @@ def generate_fraud_plan(
         _apply_cross_entity(group, shared_trans_dts, overlay, rng)
         scheme_counts[FraudScheme.CROSS_ENTITY.value] += 1
 
+    # --- Signal dropout: some fraud rows lose all per-scheme overrides ---
+    fraud_idx = np.where(overlay["is_fraud"])[0]
+    n_drop = int(len(fraud_idx) * signal_dropout)
+    if n_drop > 0:
+        drop_idx = rng.choice(fraud_idx, size=n_drop, replace=False)
+        _clear_overlay_at_indices(overlay, drop_idx)
+        n_stealth = n_drop
+    else:
+        n_stealth = 0
+
+    # --- Hard negatives: pick legit rows that will receive a fraud-like overlay ---
+    legit_idx = np.where(~overlay["is_fraud"])[0]
+    n_hard_neg = int(len(legit_idx) * hard_negative_rate)
+    if n_hard_neg > 0:
+        hard_neg_idx = rng.choice(legit_idx, size=n_hard_neg, replace=False)
+        # Mark them as signal so universal signature applies, but is_fraud stays False
+    else:
+        hard_neg_idx = np.array([], dtype=np.int64)
+
+    # signal_mask = (fraud with intact signal) | hard_negative
+    overlay["signal_mask"][:] = overlay["is_fraud"]
+    if n_stealth > 0:
+        overlay["signal_mask"][drop_idx] = False
+    overlay["signal_mask"][hard_neg_idx] = True
+
     _apply_universal_fraud_signature(overlay, rng)
 
     fraud_count = overlay["is_fraud"].sum()
+    signal_count = overlay["signal_mask"].sum()
     print(f"  Fraud transactions: {fraud_count:,} ({100 * fraud_count / n:.2f}%)")
+    print(f"  Stealth fraud (no overrides): {n_stealth:,}")
+    print(f"  Hard negatives (legit w/ fraud-like features): {n_hard_neg:,}")
+    print(f"  Signal-active rows: {signal_count:,}")
     print(f"  Fraud cards: {len(fraud_cards):,}")
     print(f"  Scheme distribution:")
     for scheme_name, count in scheme_counts.items():
@@ -647,6 +700,32 @@ def generate_fraud_plan(
 
     overlay["fraud_cards"] = fraud_cards
     return overlay
+
+
+_OVERLAY_FLOAT_KEYS = (
+    "trans_amt", "vaa_score", "falcon_score", "v24_hr_mrch_ctgy_trans_amt",
+    "travel_dist", "cash_vel", "sig_decln_amt", "sig_spend_ratio",
+)
+_OVERLAY_INT_KEYS = (
+    "v24_hr_trans_cnt", "v24_hr_mrch_ctgy_trans_cnt",
+    "sig_v6_hr_queued", "sig_v24_hr_queued",
+    "sig_tkn_dvc_crd_cnt", "sig_tot_tkn_dvc_cnt",
+)
+_OVERLAY_STR_KEYS = (
+    "auth_rgn", "entry_code", "decision_code", "mcc", "mrch_nm",
+    "cvv2_code", "cvv_code", "queue_flg", "ecom_code",
+    "wallet_id", "tkn_rqstr_id",
+)
+
+
+def _clear_overlay_at_indices(overlay: dict, idx: np.ndarray):
+    """Reset all per-feature overlay slots at the given indices to their unset defaults."""
+    for k in _OVERLAY_FLOAT_KEYS:
+        overlay[k][idx] = np.nan
+    for k in _OVERLAY_INT_KEYS:
+        overlay[k][idx] = -1
+    for k in _OVERLAY_STR_KEYS:
+        overlay[k][idx] = ""
 
 
 def slice_fraud_overlay(overlay: dict, start: int, end: int) -> dict:
@@ -787,9 +866,14 @@ def generate_trans_crd_authrztn(
         tkn[i] = None
     del tkn_arr
 
-    # Apply fraud overlay overrides
+    # Apply fraud overlay overrides — use signal_mask (not is_fraud) so that:
+    #   - stealth-fraud rows (is_fraud=True, signal_mask=False) get NO overrides
+    #   - hard-negative rows (is_fraud=False, signal_mask=True) DO get overrides
     if fraud_overlay is not None:
-        fm = fraud_overlay["is_fraud"]
+        sm = fraud_overlay.get("signal_mask")
+        if sm is None or not sm.any():
+            sm = fraud_overlay["is_fraud"]
+        fm = sm
         if fm.any():
             amt_mask = fm & ~np.isnan(fraud_overlay["trans_amt"])
             trans_amts[amt_mask] = fraud_overlay["trans_amt"][amt_mask]
@@ -938,15 +1022,21 @@ def generate_trans_card_authrzn_sig_tran_aggr(
     del _rpt_series
 
     if fraud_overlay is not None:
-        fm = fraud_overlay["is_fraud"]
-        if fm.any():
-            drvd_frd[fm] = 1
+        # is_fraud drives label fields; signal_mask drives feature overrides
+        is_fraud_mask = fraud_overlay["is_fraud"]
+        sm = fraud_overlay.get("signal_mask")
+        if sm is None or not sm.any():
+            sm = is_fraud_mask
+        if is_fraud_mask.any():
+            drvd_frd[is_fraud_mask] = 1
             dec_ov = fraud_overlay["decision_code"]
-            has_dec = fm & (dec_ov != "")
+            has_dec = is_fraud_mask & (dec_ov != "")
             apprd_frd[has_dec & (dec_ov == "A")] = 1
             dcln_frd[has_dec & (dec_ov == "D")] = 1
-            no_dec = fm & (dec_ov == "")
+            no_dec = is_fraud_mask & (dec_ov == "")
             apprd_frd[no_dec] = 1
+        fm = sm
+        if fm.any():
             q6_mask = fm & (fraud_overlay["sig_v6_hr_queued"] >= 0)
             _6hr_cnt[q6_mask] = fraud_overlay["sig_v6_hr_queued"][q6_mask]
             q24_mask = fm & (fraud_overlay["sig_v24_hr_queued"] >= 0)
