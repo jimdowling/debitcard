@@ -206,9 +206,18 @@ def power_law_indices(rng: np.random.Generator, pool_size: int, n: int, alpha: f
 # ---------------------------------------------------------------------------
 
 def _make_empty_overlay(n: int) -> dict:
-    """Create an empty fraud overlay dict with arrays of length n."""
+    """Create an empty fraud overlay dict with arrays of length n.
+
+    Two boolean masks govern behavior:
+      is_fraud: drives the label (apprd_frd_ind / dcln_frd_ind in the sig FG).
+      signal_mask: drives whether feature overrides are applied. By default
+        signal_mask == is_fraud, but the noise-injection step rewrites it so
+        some fraud rows are "stealth" (label only, no overrides) and some legit
+        rows are "hard negatives" (overrides applied, label stays 0).
+    """
     return {
         "is_fraud": np.zeros(n, dtype=bool),
+        "signal_mask": np.zeros(n, dtype=bool),
         "scheme": np.full(n, "", dtype="U30"),
         "trans_amt": np.full(n, np.nan),
         "vaa_score": np.full(n, np.nan),
@@ -249,80 +258,104 @@ def _cluster_timestamps(shared_trans_dts: np.ndarray, indices: np.ndarray,
 
 
 def _apply_velocity_spike(card_indices, shared_trans_dts, overlay, rng):
-    n_fraud = min(rng.integers(10, 21), len(card_indices))
+    n_fraud = min(rng.integers(6, 14), len(card_indices))
     chosen = rng.choice(card_indices, size=n_fraud, replace=False)
     base_ts = shared_trans_dts[card_indices[0]].astype(np.int64)
-    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 30, rng)
+    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 60, rng)
     overlay["is_fraud"][chosen] = True
     overlay["scheme"][chosen] = FraudScheme.VELOCITY_SPIKE.value
-    overlay["v24_hr_trans_cnt"][chosen] = rng.integers(20, 50, size=n_fraud).astype(np.int32)
-    overlay["v24_hr_mrch_ctgy_trans_cnt"][chosen] = rng.integers(8, 20, size=n_fraud).astype(np.int32)
-    overlay["falcon_score"][chosen] = rng.integers(800, 999, size=n_fraud).astype(np.float64)
-    overlay["vaa_score"][chosen] = rng.uniform(750, 980, size=n_fraud)
-    overlay["queue_flg"][chosen] = "Y"
-    overlay["sig_v6_hr_queued"][chosen] = rng.integers(8, 25, size=n_fraud).astype(np.int32)
-    overlay["sig_v24_hr_queued"][chosen] = rng.integers(15, 40, size=n_fraud).astype(np.int32)
-    overlay["sig_spend_ratio"][chosen] = np.round(rng.uniform(6.0, 20.0, size=n_fraud), 3)
+    overlay["v24_hr_trans_cnt"][chosen] = rng.integers(8, 22, size=n_fraud).astype(np.int32)
+    overlay["v24_hr_mrch_ctgy_trans_cnt"][chosen] = rng.integers(3, 10, size=n_fraud).astype(np.int32)
+    overlay["falcon_score"][chosen] = rng.integers(400, 850, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(350, 800, size=n_fraud)
+    # queue_flg left mostly unset so universal stealth applies probabilistically
+    overlay["sig_v6_hr_queued"][chosen] = rng.integers(2, 10, size=n_fraud).astype(np.int32)
+    overlay["sig_v24_hr_queued"][chosen] = rng.integers(5, 18, size=n_fraud).astype(np.int32)
+    overlay["sig_spend_ratio"][chosen] = np.round(rng.uniform(2.0, 7.0, size=n_fraud), 3)
 
 
 def _apply_card_testing(card_indices, shared_trans_dts, overlay, rng):
-    n_fraud = min(rng.integers(5, 16), len(card_indices))
+    n_fraud = min(rng.integers(3, 10), len(card_indices))
     chosen = rng.choice(card_indices, size=n_fraud, replace=False)
     base_ts = shared_trans_dts[card_indices[0]].astype(np.int64)
-    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 120, rng)
+    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 240, rng)
     overlay["is_fraud"][chosen] = True
     overlay["scheme"][chosen] = FraudScheme.CARD_TESTING.value
-    overlay["trans_amt"][chosen] = np.round(rng.uniform(0.01, 2.00, size=n_fraud), 2)
-    overlay["mcc"][chosen] = rng.choice(["5999", "4829"], size=n_fraud)
-    overlay["entry_code"][chosen] = "09"
-    overlay["v24_hr_trans_cnt"][chosen] = rng.integers(15, 40, size=n_fraud).astype(np.int32)
-    overlay["falcon_score"][chosen] = rng.integers(700, 999, size=n_fraud).astype(np.float64)
-    overlay["vaa_score"][chosen] = rng.uniform(600, 950, size=n_fraud)
-    decisions = rng.choice(["A", "D"], size=n_fraud, p=[0.15, 0.85])
+    # Mix tiny test amounts with normal-looking small amounts (50/50)
+    is_micro = rng.random(n_fraud) < 0.50
+    test_amts = np.where(
+        is_micro,
+        np.round(rng.uniform(0.50, 5.00, size=n_fraud), 2),
+        np.round(rng.lognormal(2.5, 0.6, size=n_fraud), 2),
+    )
+    overlay["trans_amt"][chosen] = test_amts
+    overlay["mcc"][chosen] = rng.choice(["5999", "4829", "5732"], size=n_fraud)
+    # entry_code partially set — only ~50% get the obvious "09" override
+    ent_choice = rng.choice(["09", "05", "07", ""], size=n_fraud, p=[0.50, 0.20, 0.20, 0.10])
+    overlay["entry_code"][chosen] = ent_choice
+    overlay["v24_hr_trans_cnt"][chosen] = rng.integers(6, 18, size=n_fraud).astype(np.int32)
+    overlay["falcon_score"][chosen] = rng.integers(350, 800, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(300, 750, size=n_fraud)
+    # Less skew toward decline (was 85% decline → 60%)
+    decisions = rng.choice(["A", "D"], size=n_fraud, p=[0.40, 0.60])
     overlay["decision_code"][chosen] = decisions
     overlay["sig_decln_amt"][chosen] = np.where(
         decisions == "D",
-        np.round(rng.uniform(0.01, 2.00, size=n_fraud), 2),
+        np.round(rng.uniform(0.50, 5.00, size=n_fraud), 2),
         0.0,
     )
-    overlay["v24_hr_mrch_ctgy_trans_cnt"][chosen] = rng.integers(10, 30, size=n_fraud).astype(np.int32)
+    overlay["v24_hr_mrch_ctgy_trans_cnt"][chosen] = rng.integers(4, 12, size=n_fraud).astype(np.int32)
 
 
 def _apply_geo_inconsistency(card_indices, shared_trans_dts, overlay, rng):
-    n_fraud = min(rng.integers(4, 10), len(card_indices))
+    n_fraud = min(rng.integers(3, 8), len(card_indices))
     chosen = rng.choice(card_indices, size=n_fraud, replace=False)
     base_ts = shared_trans_dts[card_indices[0]].astype(np.int64)
-    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 120, rng)
+    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 240, rng)
     overlay["is_fraud"][chosen] = True
     overlay["scheme"][chosen] = FraudScheme.GEO_INCONSISTENCY.value
     geo_set = GEO_SETS[rng.integers(0, len(GEO_SETS))]
     regions = [geo_set[i % len(geo_set)] for i in range(n_fraud)]
     overlay["auth_rgn"][chosen] = regions
-    entry_modes = ["09", "80", "81"]
-    entries = [entry_modes[i % len(entry_modes)] for i in range(n_fraud)]
-    overlay["entry_code"][chosen] = entries
-    overlay["travel_dist"][chosen] = np.round(rng.uniform(2000, 8000, size=n_fraud), 1)
-    overlay["falcon_score"][chosen] = rng.integers(800, 999, size=n_fraud).astype(np.float64)
-    overlay["vaa_score"][chosen] = rng.uniform(750, 990, size=n_fraud)
-    overlay["trans_amt"][chosen] = np.round(rng.lognormal(6.5, 0.8, size=n_fraud), 2)
+    # Mix entry modes so token entry isn't a hard giveaway
+    entry_modes = rng.choice(["09", "80", "81", "05", "07"], size=n_fraud, p=[0.30, 0.15, 0.15, 0.20, 0.20])
+    overlay["entry_code"][chosen] = entry_modes
+    # Travel distance: moderate elevation (legit can travel 200mi, so 500-2500 overlaps)
+    overlay["travel_dist"][chosen] = np.round(rng.uniform(500, 2500, size=n_fraud), 1)
+    overlay["falcon_score"][chosen] = rng.integers(400, 850, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(350, 800, size=n_fraud)
+    overlay["trans_amt"][chosen] = np.round(rng.lognormal(5.0, 0.9, size=n_fraud), 2)
 
 
 def _apply_merchant_anomaly(card_indices, shared_trans_dts, overlay, rng):
-    n_fraud = min(rng.integers(3, 8), len(card_indices))
+    n_fraud = min(rng.integers(2, 6), len(card_indices))
     chosen = rng.choice(card_indices, size=n_fraud, replace=False)
     overlay["is_fraud"][chosen] = True
     overlay["scheme"][chosen] = FraudScheme.MERCHANT_ANOMALY.value
-    overlay["mcc"][chosen] = rng.choice(HIGH_RISK_MCC_CODES, size=n_fraud)
-    overlay["mrch_nm"][chosen] = rng.choice(SUSPICIOUS_MERCHANT_NAMES, size=n_fraud)
-    overlay["falcon_score"][chosen] = rng.integers(750, 999, size=n_fraud).astype(np.float64)
-    overlay["vaa_score"][chosen] = rng.uniform(650, 950, size=n_fraud)
-    overlay["v24_hr_mrch_ctgy_trans_amt"][chosen] = np.round(rng.uniform(3000, 15000, size=n_fraud), 2)
-    overlay["trans_amt"][chosen] = np.round(rng.lognormal(7.0, 0.5, size=n_fraud), 2)
-    overlay["v24_hr_mrch_ctgy_trans_cnt"][chosen] = rng.integers(5, 15, size=n_fraud).astype(np.int32)
+    # 60% high-risk MCC, 40% normal MCC (sophisticated fraud blends in)
+    use_high_risk = rng.random(n_fraud) < 0.60
+    overlay["mcc"][chosen] = np.where(
+        use_high_risk,
+        rng.choice(HIGH_RISK_MCC_CODES, size=n_fraud),
+        rng.choice(MCC_CODES, size=n_fraud),
+    )
+    # Only set suspicious merchant name 50% of the time
+    use_susp_name = rng.random(n_fraud) < 0.50
+    merch_names_chosen = np.where(
+        use_susp_name,
+        rng.choice(SUSPICIOUS_MERCHANT_NAMES, size=n_fraud),
+        "",
+    )
+    overlay["mrch_nm"][chosen] = merch_names_chosen
+    overlay["falcon_score"][chosen] = rng.integers(400, 850, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(300, 800, size=n_fraud)
+    overlay["v24_hr_mrch_ctgy_trans_amt"][chosen] = np.round(rng.uniform(500, 4000, size=n_fraud), 2)
+    overlay["trans_amt"][chosen] = np.round(rng.lognormal(5.0, 0.8, size=n_fraud), 2)
+    overlay["v24_hr_mrch_ctgy_trans_cnt"][chosen] = rng.integers(2, 7, size=n_fraud).astype(np.int32)
 
 
 def _apply_amount_anomaly(card_indices, shared_trans_dts, overlay, rng):
-    n_fraud = min(rng.integers(3, 8), len(card_indices))
+    n_fraud = min(rng.integers(2, 6), len(card_indices))
     chosen = rng.choice(card_indices, size=n_fraud, replace=False)
     overlay["is_fraud"][chosen] = True
     overlay["scheme"][chosen] = FraudScheme.AMOUNT_ANOMALY.value
@@ -330,187 +363,220 @@ def _apply_amount_anomaly(card_indices, shared_trans_dts, overlay, rng):
     for i in range(n_fraud):
         pattern = rng.integers(0, 3)
         if pattern == 0:
-            amounts[i] = round(rng.uniform(3000, 9999), 2)
+            amounts[i] = round(rng.uniform(600, 3500), 2)
         elif pattern == 1:
-            amounts[i] = rng.choice([500.0, 1000.0, 2000.0, 2500.0, 3000.0, 5000.0])
+            amounts[i] = rng.choice([200.0, 300.0, 500.0, 750.0, 1000.0, 1500.0, 2000.0])
         else:
-            amounts[i] = rng.choice([499.99, 999.99, 2499.99, 4999.99, 9999.99])
+            amounts[i] = rng.choice([199.99, 299.99, 499.99, 999.99, 1499.99, 1999.99])
     overlay["trans_amt"][chosen] = amounts
-    overlay["falcon_score"][chosen] = rng.integers(800, 999, size=n_fraud).astype(np.float64)
-    overlay["vaa_score"][chosen] = rng.uniform(700, 980, size=n_fraud)
-    overlay["sig_spend_ratio"][chosen] = np.round(rng.uniform(8.0, 25.0, size=n_fraud), 3)
-    overlay["cash_vel"][chosen] = np.round(rng.uniform(1000, 8000, size=n_fraud), 2)
+    overlay["falcon_score"][chosen] = rng.integers(400, 850, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(350, 800, size=n_fraud)
+    overlay["sig_spend_ratio"][chosen] = np.round(rng.uniform(3.0, 9.0, size=n_fraud), 3)
+    overlay["cash_vel"][chosen] = np.round(rng.uniform(300, 2500, size=n_fraud), 2)
 
 
 def _apply_odd_hour(card_indices, shared_trans_dts, overlay, rng):
-    n_fraud = min(rng.integers(3, 8), len(card_indices))
+    n_fraud = min(rng.integers(2, 6), len(card_indices))
     chosen = rng.choice(card_indices, size=n_fraud, replace=False)
     for idx in chosen:
         ts = shared_trans_dts[idx].astype("datetime64[D]").astype(np.int64) * 86400 * 1_000_000
-        hour_offset = rng.uniform(2.0, 5.0) * 3600 * 1_000_000
+        # Widen window: 1-6am instead of 2-5am
+        hour_offset = rng.uniform(1.0, 6.0) * 3600 * 1_000_000
         jitter = rng.integers(0, 3600 * 1_000_000)
         shared_trans_dts[idx] = np.datetime64(int(ts + hour_offset + jitter), "us")
     overlay["is_fraud"][chosen] = True
     overlay["scheme"][chosen] = FraudScheme.ODD_HOUR.value
-    overlay["entry_code"][chosen] = rng.choice(["09", "80", "81"], size=n_fraud)
-    overlay["falcon_score"][chosen] = rng.integers(700, 999, size=n_fraud).astype(np.float64)
-    overlay["vaa_score"][chosen] = rng.uniform(600, 950, size=n_fraud)
-    overlay["trans_amt"][chosen] = np.round(rng.lognormal(6.0, 1.0, size=n_fraud), 2)
-    overlay["ecom_code"][chosen] = rng.choice(["01", "02", "03"], size=n_fraud)
+    overlay["entry_code"][chosen] = rng.choice(["09", "80", "81", "05", "07"], size=n_fraud, p=[0.30, 0.15, 0.15, 0.20, 0.20])
+    overlay["falcon_score"][chosen] = rng.integers(350, 800, size=n_fraud).astype(np.float64)
+    overlay["vaa_score"][chosen] = rng.uniform(300, 750, size=n_fraud)
+    overlay["trans_amt"][chosen] = np.round(rng.lognormal(4.5, 1.0, size=n_fraud), 2)
+    # Only 50% e-com (was 100%)
+    ecom_choice = np.where(rng.random(n_fraud) < 0.50, rng.choice(["01", "02", "03"], size=n_fraud), "")
+    overlay["ecom_code"][chosen] = ecom_choice
 
 
 def _apply_high_decline_ratio(card_indices, shared_trans_dts, overlay, rng):
-    n_fraud = min(rng.integers(4, 10), len(card_indices))
+    n_fraud = min(rng.integers(3, 8), len(card_indices))
     chosen = rng.choice(card_indices, size=n_fraud, replace=False)
     base_ts = shared_trans_dts[card_indices[0]].astype(np.int64)
-    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 90, rng)
+    _cluster_timestamps(shared_trans_dts, chosen, base_ts, 180, rng)
     overlay["is_fraud"][chosen] = True
     overlay["scheme"][chosen] = FraudScheme.HIGH_DECLINE_RATIO.value
-    decisions = np.full(n_fraud, "D")
+    # Mix of decline/approve — 60% decline, last is approve (was 100% decline + 1 approve)
+    decisions = np.where(rng.random(n_fraud) < 0.60, "D", "A")
     decisions[-1] = "A"
     overlay["decision_code"][chosen] = decisions
-    cvv2 = np.full(n_fraud, "N")
+    # CVV mismatches only 60% of the time (was 100%)
+    cvv2 = np.where(rng.random(n_fraud) < 0.60, "N", "M")
     cvv2[-1] = "M"
     overlay["cvv2_code"][chosen] = cvv2
-    cvv = np.full(n_fraud, "N")
+    cvv = np.where(rng.random(n_fraud) < 0.60, "N", "M")
     cvv[-1] = "M"
     overlay["cvv_code"][chosen] = cvv
-    base_score = rng.integers(700, 850)
-    escalation = np.linspace(0, 200, n_fraud)
+    base_score = rng.integers(350, 600)
+    escalation = np.linspace(0, 150, n_fraud)
     scores = np.clip(base_score + escalation, 0, 999).astype(np.float64)
     overlay["falcon_score"][chosen] = scores
-    overlay["vaa_score"][chosen] = rng.uniform(700, 980, size=n_fraud)
-    decline_amts = np.round(rng.lognormal(6, 1, size=n_fraud), 2)
+    overlay["vaa_score"][chosen] = rng.uniform(300, 750, size=n_fraud)
+    decline_amts = np.round(rng.lognormal(4.5, 1, size=n_fraud), 2)
     overlay["sig_decln_amt"][chosen] = np.where(decisions == "D", decline_amts, 0.0)
-    overlay["sig_v6_hr_queued"][chosen] = rng.integers(5, 15, size=n_fraud).astype(np.int32)
-    overlay["sig_v24_hr_queued"][chosen] = rng.integers(10, 25, size=n_fraud).astype(np.int32)
+    overlay["sig_v6_hr_queued"][chosen] = rng.integers(1, 7, size=n_fraud).astype(np.int32)
+    overlay["sig_v24_hr_queued"][chosen] = rng.integers(3, 12, size=n_fraud).astype(np.int32)
 
 
 def _apply_cross_entity(card_indices_list, shared_trans_dts, overlay, rng):
     shared_wallet = f"WLT_FRAUD_{rng.integers(10000, 99999)}"
     shared_token = f"TR_FRAUD_{rng.integers(100000, 999999)}"
     for card_indices in card_indices_list:
-        n_fraud = min(rng.integers(3, 8), len(card_indices))
+        n_fraud = min(rng.integers(2, 6), len(card_indices))
         chosen = rng.choice(card_indices, size=n_fraud, replace=False)
         overlay["is_fraud"][chosen] = True
         overlay["scheme"][chosen] = FraudScheme.CROSS_ENTITY.value
-        overlay["wallet_id"][chosen] = shared_wallet
-        overlay["tkn_rqstr_id"][chosen] = shared_token
-        overlay["falcon_score"][chosen] = rng.integers(750, 999, size=n_fraud).astype(np.float64)
-        overlay["vaa_score"][chosen] = rng.uniform(650, 980, size=n_fraud)
-        overlay["sig_tkn_dvc_crd_cnt"][chosen] = rng.integers(10, 30, size=n_fraud).astype(np.int32)
-        overlay["sig_tot_tkn_dvc_cnt"][chosen] = rng.integers(20, 50, size=n_fraud).astype(np.int32)
-        overlay["entry_code"][chosen] = rng.choice(["80", "81"], size=n_fraud)
+        # Only mark shared identifiers 60% of the time — sophisticated rings rotate IDs
+        if rng.random() < 0.60:
+            overlay["wallet_id"][chosen] = shared_wallet
+        if rng.random() < 0.60:
+            overlay["tkn_rqstr_id"][chosen] = shared_token
+        overlay["falcon_score"][chosen] = rng.integers(400, 850, size=n_fraud).astype(np.float64)
+        overlay["vaa_score"][chosen] = rng.uniform(350, 800, size=n_fraud)
+        overlay["sig_tkn_dvc_crd_cnt"][chosen] = rng.integers(3, 10, size=n_fraud).astype(np.int32)
+        overlay["sig_tot_tkn_dvc_cnt"][chosen] = rng.integers(6, 18, size=n_fraud).astype(np.int32)
+        # Mix entry modes
+        overlay["entry_code"][chosen] = rng.choice(["80", "81", "05", "07"], size=n_fraud, p=[0.30, 0.30, 0.20, 0.20])
 
 
 def _apply_universal_fraud_signature(overlay: dict, rng: np.random.Generator):
-    """Apply a common multi-dimensional outlier signature to ALL fraud transactions."""
-    fm = overlay["is_fraud"]
+    """Apply a SUBTLE multi-dimensional outlier signature to fraud transactions.
+
+    Each feature override only fires with probability `p_apply` on a per-row basis,
+    so each fraud row gets a random subset of override features rather than the
+    full set. This produces realistic noise — sophisticated fraud rings vary their
+    fingerprint, and many fraud transactions look near-normal on any single axis.
+    The magnitudes are also closer to the legit distribution to reduce trivial
+    separability.
+    """
+    # Universal signature operates on signal_mask, which excludes stealth fraud
+    # (label-only rows) and includes hard negatives (legit rows with anomalous
+    # features but no fraud label).
+    fm = overlay["signal_mask"] if overlay["signal_mask"].any() else overlay["is_fraud"]
     n_fraud = fm.sum()
     if n_fraud == 0:
         return
 
-    # Risk scores
-    vaa_unset = fm & np.isnan(overlay["vaa_score"])
+    p_apply = 0.25  # only ~25% of signal rows get any given override (was ~40%)
+
+    def _stealth_mask(base_mask: np.ndarray) -> np.ndarray:
+        if not base_mask.any():
+            return base_mask
+        idx = np.where(base_mask)[0]
+        keep = rng.random(len(idx)) < p_apply
+        out = np.zeros_like(base_mask)
+        out[idx[keep]] = True
+        return out
+
+    # Risk scores — narrower elevation, overlapping with legit upper tail
+    vaa_unset = _stealth_mask(fm & np.isnan(overlay["vaa_score"]))
     n_vaa = vaa_unset.sum()
     if n_vaa > 0:
-        overlay["vaa_score"][vaa_unset] = rng.uniform(500, 950, size=n_vaa)
-    falcon_unset = fm & np.isnan(overlay["falcon_score"])
+        overlay["vaa_score"][vaa_unset] = rng.uniform(250, 700, size=n_vaa)
+    falcon_unset = _stealth_mask(fm & np.isnan(overlay["falcon_score"]))
     n_falcon = falcon_unset.sum()
     if n_falcon > 0:
-        overlay["falcon_score"][falcon_unset] = rng.integers(500, 950, size=n_falcon).astype(np.float64)
+        overlay["falcon_score"][falcon_unset] = rng.integers(250, 700, size=n_falcon).astype(np.float64)
 
-    # CVV mismatch: 70%
-    cvv2_unset = fm & (overlay["cvv2_code"] == "")
+    # CVV mismatch: 35% (was 70%)
+    cvv2_unset = _stealth_mask(fm & (overlay["cvv2_code"] == ""))
     n_cvv2 = cvv2_unset.sum()
     if n_cvv2 > 0:
-        overlay["cvv2_code"][cvv2_unset] = np.where(rng.random(n_cvv2) < 0.70, "N", "M")
-    cvv_unset = fm & (overlay["cvv_code"] == "")
+        overlay["cvv2_code"][cvv2_unset] = np.where(rng.random(n_cvv2) < 0.35, "N", "M")
+    cvv_unset = _stealth_mask(fm & (overlay["cvv_code"] == ""))
     n_cvv = cvv_unset.sum()
     if n_cvv > 0:
-        overlay["cvv_code"][cvv_unset] = np.where(rng.random(n_cvv) < 0.70, "N", "M")
+        overlay["cvv_code"][cvv_unset] = np.where(rng.random(n_cvv) < 0.35, "N", "M")
 
-    # Queue flag: 80%
-    q_unset = fm & (overlay["queue_flg"] == "")
+    # Queue flag: 40% (was 80%)
+    q_unset = _stealth_mask(fm & (overlay["queue_flg"] == ""))
     n_q = q_unset.sum()
     if n_q > 0:
-        overlay["queue_flg"][q_unset] = np.where(rng.random(n_q) < 0.80, "Y", "N")
+        overlay["queue_flg"][q_unset] = np.where(rng.random(n_q) < 0.40, "Y", "N")
 
-    # E-commerce: 60%
-    ecom_unset = fm & (overlay["ecom_code"] == "")
+    # E-commerce: 30% (was 60%)
+    ecom_unset = _stealth_mask(fm & (overlay["ecom_code"] == ""))
     n_ecom = ecom_unset.sum()
     if n_ecom > 0:
         overlay["ecom_code"][ecom_unset] = np.where(
-            rng.random(n_ecom) < 0.60, rng.choice(["01", "02", "03"], size=n_ecom), ""
+            rng.random(n_ecom) < 0.30, rng.choice(["01", "02", "03"], size=n_ecom), ""
         )
 
     # Entry mode
-    ent_unset = fm & (overlay["entry_code"] == "")
+    ent_unset = _stealth_mask(fm & (overlay["entry_code"] == ""))
     n_ent = ent_unset.sum()
     if n_ent > 0:
-        overlay["entry_code"][ent_unset] = rng.choice(["09", "80", "81"], size=n_ent, p=[0.50, 0.25, 0.25])
+        overlay["entry_code"][ent_unset] = rng.choice(
+            ["09", "80", "81", "05", "07"], size=n_ent, p=[0.30, 0.15, 0.15, 0.20, 0.20]
+        )
 
-    # Travel distance
-    td_unset = fm & np.isnan(overlay["travel_dist"])
+    # Travel distance — much closer to legit range
+    td_unset = _stealth_mask(fm & np.isnan(overlay["travel_dist"]))
     n_td = td_unset.sum()
     if n_td > 0:
-        overlay["travel_dist"][td_unset] = np.round(rng.uniform(200, 3000, size=n_td), 1)
+        overlay["travel_dist"][td_unset] = np.round(rng.uniform(50, 800, size=n_td), 1)
 
-    # Cash velocity
-    cv_unset = fm & np.isnan(overlay["cash_vel"])
+    # Cash velocity — closer to legit
+    cv_unset = _stealth_mask(fm & np.isnan(overlay["cash_vel"]))
     n_cv = cv_unset.sum()
     if n_cv > 0:
-        overlay["cash_vel"][cv_unset] = np.round(rng.uniform(500, 5000, size=n_cv), 2)
+        overlay["cash_vel"][cv_unset] = np.round(rng.uniform(100, 1500, size=n_cv), 2)
 
-    # Transaction amount
-    amt_unset = fm & np.isnan(overlay["trans_amt"])
+    # Transaction amount — much smaller skew (legit median ~$33, fraud median ~$90)
+    amt_unset = _stealth_mask(fm & np.isnan(overlay["trans_amt"]))
     n_amt = amt_unset.sum()
     if n_amt > 0:
-        overlay["trans_amt"][amt_unset] = np.round(rng.lognormal(6.0, 1.0, size=n_amt), 2)
+        overlay["trans_amt"][amt_unset] = np.round(rng.lognormal(4.5, 1.0, size=n_amt), 2)
 
-    # Velocity
-    v24_unset = fm & (overlay["v24_hr_trans_cnt"] < 0)
+    # Velocity — much smaller
+    v24_unset = _stealth_mask(fm & (overlay["v24_hr_trans_cnt"] < 0))
     n_v24 = v24_unset.sum()
     if n_v24 > 0:
-        overlay["v24_hr_trans_cnt"][v24_unset] = rng.integers(8, 25, size=n_v24).astype(np.int32)
-    vmcc_unset = fm & (overlay["v24_hr_mrch_ctgy_trans_cnt"] < 0)
+        overlay["v24_hr_trans_cnt"][v24_unset] = rng.integers(3, 10, size=n_v24).astype(np.int32)
+    vmcc_unset = _stealth_mask(fm & (overlay["v24_hr_mrch_ctgy_trans_cnt"] < 0))
     n_vmcc = vmcc_unset.sum()
     if n_vmcc > 0:
-        overlay["v24_hr_mrch_ctgy_trans_cnt"][vmcc_unset] = rng.integers(4, 12, size=n_vmcc).astype(np.int32)
-    vamt_unset = fm & np.isnan(overlay["v24_hr_mrch_ctgy_trans_amt"])
+        overlay["v24_hr_mrch_ctgy_trans_cnt"][vmcc_unset] = rng.integers(2, 6, size=n_vmcc).astype(np.int32)
+    vamt_unset = _stealth_mask(fm & np.isnan(overlay["v24_hr_mrch_ctgy_trans_amt"]))
     n_vamt = vamt_unset.sum()
     if n_vamt > 0:
-        overlay["v24_hr_mrch_ctgy_trans_amt"][vamt_unset] = np.round(rng.uniform(1000, 8000, size=n_vamt), 2)
+        overlay["v24_hr_mrch_ctgy_trans_amt"][vamt_unset] = np.round(rng.uniform(300, 3000, size=n_vamt), 2)
 
-    # Sig tran aggr
-    sq6_unset = fm & (overlay["sig_v6_hr_queued"] < 0)
+    # Sig tran aggr — closer to legit
+    sq6_unset = _stealth_mask(fm & (overlay["sig_v6_hr_queued"] < 0))
     n_sq6 = sq6_unset.sum()
     if n_sq6 > 0:
-        overlay["sig_v6_hr_queued"][sq6_unset] = rng.integers(3, 12, size=n_sq6).astype(np.int32)
-    sq24_unset = fm & (overlay["sig_v24_hr_queued"] < 0)
+        overlay["sig_v6_hr_queued"][sq6_unset] = rng.integers(1, 5, size=n_sq6).astype(np.int32)
+    sq24_unset = _stealth_mask(fm & (overlay["sig_v24_hr_queued"] < 0))
     n_sq24 = sq24_unset.sum()
     if n_sq24 > 0:
-        overlay["sig_v24_hr_queued"][sq24_unset] = rng.integers(5, 20, size=n_sq24).astype(np.int32)
-    sr_unset = fm & np.isnan(overlay["sig_spend_ratio"])
+        overlay["sig_v24_hr_queued"][sq24_unset] = rng.integers(2, 8, size=n_sq24).astype(np.int32)
+    sr_unset = _stealth_mask(fm & np.isnan(overlay["sig_spend_ratio"]))
     n_sr = sr_unset.sum()
     if n_sr > 0:
-        overlay["sig_spend_ratio"][sr_unset] = np.round(rng.uniform(4.0, 15.0, size=n_sr), 3)
+        overlay["sig_spend_ratio"][sr_unset] = np.round(rng.uniform(1.5, 5.0, size=n_sr), 3)
 
-    # Token/device counts
-    tdc_unset = fm & (overlay["sig_tkn_dvc_crd_cnt"] < 0)
+    # Token/device counts — closer to legit
+    tdc_unset = _stealth_mask(fm & (overlay["sig_tkn_dvc_crd_cnt"] < 0))
     n_tdc = tdc_unset.sum()
     if n_tdc > 0:
-        overlay["sig_tkn_dvc_crd_cnt"][tdc_unset] = rng.integers(4, 15, size=n_tdc).astype(np.int32)
-    ttdc_unset = fm & (overlay["sig_tot_tkn_dvc_cnt"] < 0)
+        overlay["sig_tkn_dvc_crd_cnt"][tdc_unset] = rng.integers(2, 7, size=n_tdc).astype(np.int32)
+    ttdc_unset = _stealth_mask(fm & (overlay["sig_tot_tkn_dvc_cnt"] < 0))
     n_ttdc = ttdc_unset.sum()
     if n_ttdc > 0:
-        overlay["sig_tot_tkn_dvc_cnt"][ttdc_unset] = rng.integers(8, 30, size=n_ttdc).astype(np.int32)
+        overlay["sig_tot_tkn_dvc_cnt"][ttdc_unset] = rng.integers(3, 10, size=n_ttdc).astype(np.int32)
 
     # Declined amount
-    da_unset = fm & np.isnan(overlay["sig_decln_amt"])
+    da_unset = _stealth_mask(fm & np.isnan(overlay["sig_decln_amt"]))
     n_da = da_unset.sum()
     if n_da > 0:
-        overlay["sig_decln_amt"][da_unset] = np.round(rng.lognormal(5, 1, size=n_da), 2)
+        overlay["sig_decln_amt"][da_unset] = np.round(rng.lognormal(4, 1, size=n_da), 2)
 
 
 def generate_fraud_plan(
@@ -519,7 +585,19 @@ def generate_fraud_plan(
     card_pool: np.ndarray,
     rng: np.random.Generator,
     fraud_rate: float = 0.025,
+    signal_dropout: float = 0.35,
+    hard_negative_rate: float = 0.012,
 ) -> dict:
+    """Generate fraud overlay plan with label noise.
+
+    Args:
+        signal_dropout: Fraction of fraud rows that get NO scheme overlay applied
+            (only universal signature attempts, which themselves are stealth). These
+            fraud rows look like legit on most features — sophisticated fraud.
+        hard_negative_rate: Fraction of legit rows that get a fraud-like overlay
+            applied without setting is_fraud=True. These look anomalous but are not
+            labeled fraud — confounders that should depress precision.
+    """
     """Generate a fraud overlay plan that assigns realistic fraud schemes to cards."""
     n = len(shared_crd_nums)
     overlay = _make_empty_overlay(n)
@@ -581,10 +659,39 @@ def generate_fraud_plan(
         _apply_cross_entity(group, shared_trans_dts, overlay, rng)
         scheme_counts[FraudScheme.CROSS_ENTITY.value] += 1
 
+    # --- Signal dropout: some fraud rows lose all per-scheme overrides ---
+    fraud_idx = np.where(overlay["is_fraud"])[0]
+    n_drop = int(len(fraud_idx) * signal_dropout)
+    if n_drop > 0:
+        drop_idx = rng.choice(fraud_idx, size=n_drop, replace=False)
+        _clear_overlay_at_indices(overlay, drop_idx)
+        n_stealth = n_drop
+    else:
+        n_stealth = 0
+
+    # --- Hard negatives: pick legit rows that will receive a fraud-like overlay ---
+    legit_idx = np.where(~overlay["is_fraud"])[0]
+    n_hard_neg = int(len(legit_idx) * hard_negative_rate)
+    if n_hard_neg > 0:
+        hard_neg_idx = rng.choice(legit_idx, size=n_hard_neg, replace=False)
+        # Mark them as signal so universal signature applies, but is_fraud stays False
+    else:
+        hard_neg_idx = np.array([], dtype=np.int64)
+
+    # signal_mask = (fraud with intact signal) | hard_negative
+    overlay["signal_mask"][:] = overlay["is_fraud"]
+    if n_stealth > 0:
+        overlay["signal_mask"][drop_idx] = False
+    overlay["signal_mask"][hard_neg_idx] = True
+
     _apply_universal_fraud_signature(overlay, rng)
 
     fraud_count = overlay["is_fraud"].sum()
+    signal_count = overlay["signal_mask"].sum()
     print(f"  Fraud transactions: {fraud_count:,} ({100 * fraud_count / n:.2f}%)")
+    print(f"  Stealth fraud (no overrides): {n_stealth:,}")
+    print(f"  Hard negatives (legit w/ fraud-like features): {n_hard_neg:,}")
+    print(f"  Signal-active rows: {signal_count:,}")
     print(f"  Fraud cards: {len(fraud_cards):,}")
     print(f"  Scheme distribution:")
     for scheme_name, count in scheme_counts.items():
@@ -593,6 +700,32 @@ def generate_fraud_plan(
 
     overlay["fraud_cards"] = fraud_cards
     return overlay
+
+
+_OVERLAY_FLOAT_KEYS = (
+    "trans_amt", "vaa_score", "falcon_score", "v24_hr_mrch_ctgy_trans_amt",
+    "travel_dist", "cash_vel", "sig_decln_amt", "sig_spend_ratio",
+)
+_OVERLAY_INT_KEYS = (
+    "v24_hr_trans_cnt", "v24_hr_mrch_ctgy_trans_cnt",
+    "sig_v6_hr_queued", "sig_v24_hr_queued",
+    "sig_tkn_dvc_crd_cnt", "sig_tot_tkn_dvc_cnt",
+)
+_OVERLAY_STR_KEYS = (
+    "auth_rgn", "entry_code", "decision_code", "mcc", "mrch_nm",
+    "cvv2_code", "cvv_code", "queue_flg", "ecom_code",
+    "wallet_id", "tkn_rqstr_id",
+)
+
+
+def _clear_overlay_at_indices(overlay: dict, idx: np.ndarray):
+    """Reset all per-feature overlay slots at the given indices to their unset defaults."""
+    for k in _OVERLAY_FLOAT_KEYS:
+        overlay[k][idx] = np.nan
+    for k in _OVERLAY_INT_KEYS:
+        overlay[k][idx] = -1
+    for k in _OVERLAY_STR_KEYS:
+        overlay[k][idx] = ""
 
 
 def slice_fraud_overlay(overlay: dict, start: int, end: int) -> dict:
@@ -633,10 +766,18 @@ def generate_trans_crd_authrztn(
     else:
         trans_dts = random_timestamps(rng, n)
 
-    trans_amts = np.clip(rng.lognormal(mean=3.5, sigma=0.8, size=n), 0.50, 2000.0)
+    # Legit amounts: heavier tail so big-ticket purchases aren't auto-suspect
+    trans_amts = np.clip(rng.lognormal(mean=3.5, sigma=1.1, size=n), 0.50, 3000.0)
     trans_amts = np.round(trans_amts, 2)
-    vaa_scores = np.round(rng.beta(1.2, 20, size=n) * 999, 1)
-    falcon_scores = (rng.beta(1.2, 20, size=n) * 999).astype(np.int32)
+    # Legit risk scores: mixture (95% low, 5% mid-range) so high scores aren't a clean fraud tell
+    vaa_low = rng.beta(1.5, 12, size=n) * 999
+    vaa_high = rng.uniform(150, 600, size=n)
+    vaa_is_high = rng.random(n) < 0.05
+    vaa_scores = np.round(np.where(vaa_is_high, vaa_high, vaa_low), 1)
+    falcon_low = rng.beta(1.5, 12, size=n) * 999
+    falcon_high = rng.uniform(150, 600, size=n)
+    falcon_is_high = rng.random(n) < 0.05
+    falcon_scores = np.where(falcon_is_high, falcon_high, falcon_low).astype(np.int32)
 
     chars = np.array(list(string.ascii_uppercase + string.digits))
     trace_cols = chars[rng.integers(0, len(chars), size=(n, 12))]
@@ -653,18 +794,38 @@ def generate_trans_crd_authrztn(
     tc_weights = [0.40, 0.15, 0.10, 0.10, 0.05, 0.08, 0.07, 0.05]
     src_syst_codes = weighted_choice(rng, trans_codes, tc_weights, n)
 
-    _24_hr_trans_cnt = rng.poisson(2, n).astype(np.int32)
-    _24_hr_mrch_ctgy_trans_amt = np.round(np.clip(rng.lognormal(3.0, 0.6, n), 0, 2000), 2)
-    _24_hr_mrch_ctgy_trans_cnt = rng.poisson(1, n).astype(np.int32)
+    # Legit velocity: mixture — most are quiet, 5% are heavy shoppers (8-25 txns/24h)
+    base_v24 = rng.poisson(2, n).astype(np.int32)
+    heavy_v24 = rng.integers(8, 25, n).astype(np.int32)
+    is_heavy = rng.random(n) < 0.05
+    _24_hr_trans_cnt = np.where(is_heavy, heavy_v24, base_v24).astype(np.int32)
+    _24_hr_mrch_ctgy_trans_amt = np.round(np.clip(rng.lognormal(3.0, 0.9, n), 0, 4000), 2)
+    base_vmcc = rng.poisson(1, n).astype(np.int32)
+    heavy_vmcc = rng.integers(3, 10, n).astype(np.int32)
+    _24_hr_mrch_ctgy_trans_cnt = np.where(is_heavy, heavy_vmcc, base_vmcc).astype(np.int32)
 
     ntwrk_ids = weighted_choice(rng, DEBIT_NETWORKS, DEBIT_NETWORK_WEIGHTS, n)
     proc_idx = rng.integers(0, len(processor_ids), n)
     proc_ids = processor_ids[proc_idx]
-    travel_dist = np.round(np.clip(rng.exponential(10, n), 0, 200), 1)
-    cash_vel = np.where(rng.random(n) < 0.85, 0.0, np.round(np.clip(rng.lognormal(3, 0.5, n), 0, 1000), 2))
+    # Legit travel: 95% local (<200mi), 4% regional (200-800mi), 1% travelers (800-2500mi)
+    travel_base = np.clip(rng.exponential(15, n), 0, 200)
+    travel_regional = rng.uniform(200, 800, n)
+    travel_far = rng.uniform(800, 2500, n)
+    travel_cat = rng.random(n)
+    travel_dist = np.round(
+        np.where(travel_cat < 0.01, travel_far,
+                 np.where(travel_cat < 0.05, travel_regional, travel_base)),
+        1,
+    )
+    # Legit cash velocity: 75% zero, 23% small, 2% larger (ATM use varies a lot)
+    cv_cat = rng.random(n)
+    cv_small = np.round(np.clip(rng.lognormal(3, 0.6, n), 0, 1000), 2)
+    cv_large = np.round(np.clip(rng.lognormal(5, 0.7, n), 0, 3000), 2)
+    cash_vel = np.where(cv_cat < 0.75, 0.0, np.where(cv_cat < 0.98, cv_small, cv_large))
     frd_non_mon = weighted_choice(rng, ["0", "1", "2", "3"], [0.90, 0.05, 0.03, 0.02], n)
-    cvv2_codes = weighted_choice(rng, ["M", "N", "P", "S", "U", ""], [0.92, 0.02, 0.02, 0.02, 0.01, 0.01], n)
-    cvv_codes = weighted_choice(rng, ["M", "N", "P", "U", ""], [0.93, 0.02, 0.02, 0.02, 0.01], n)
+    # Legit CVV: slight increase in mismatch rate so it isn't a perfect fraud tell
+    cvv2_codes = weighted_choice(rng, ["M", "N", "P", "S", "U", ""], [0.88, 0.04, 0.03, 0.02, 0.02, 0.01], n)
+    cvv_codes = weighted_choice(rng, ["M", "N", "P", "U", ""], [0.89, 0.04, 0.03, 0.02, 0.02], n)
     crd_acct_age = np.clip(rng.integers(180, 7300, n), 90, 7300).astype(np.int32)
     plastic_diff = np.clip(rng.exponential(500, n), 30, 2500).astype(np.int32)
     mobile_diff = np.clip(rng.exponential(300, n), 30, 2500).astype(np.int32)
@@ -692,7 +853,8 @@ def generate_trans_crd_authrztn(
     del wlt_arr
 
     mcc = rng.choice(MCC_CODES, n)
-    queue_flg = weighted_choice(rng, ["Y", "N"], [0.01, 0.99], n)
+    # Legit queue flag: 4% Y (up from 1%) so it isn't a perfect signal
+    queue_flg = weighted_choice(rng, ["Y", "N"], [0.04, 0.96], n)
     auth_rgn = weighted_choice(rng, AUTH_REGIONS, AUTH_REGION_WEIGHTS, n)
     _3ds = weighted_choice(rng, ["1.0", "2.0", "2.1", "2.2", ""], [0.05, 0.10, 0.20, 0.50, 0.15], n)
 
@@ -704,9 +866,14 @@ def generate_trans_crd_authrztn(
         tkn[i] = None
     del tkn_arr
 
-    # Apply fraud overlay overrides
+    # Apply fraud overlay overrides — use signal_mask (not is_fraud) so that:
+    #   - stealth-fraud rows (is_fraud=True, signal_mask=False) get NO overrides
+    #   - hard-negative rows (is_fraud=False, signal_mask=True) DO get overrides
     if fraud_overlay is not None:
-        fm = fraud_overlay["is_fraud"]
+        sm = fraud_overlay.get("signal_mask")
+        if sm is None or not sm.any():
+            sm = fraud_overlay["is_fraud"]
+        fm = sm
         if fm.any():
             amt_mask = fm & ~np.isnan(fraud_overlay["trans_amt"])
             trans_amts[amt_mask] = fraud_overlay["trans_amt"][amt_mask]
@@ -815,18 +982,34 @@ def generate_trans_card_authrzn_sig_tran_aggr(
     else:
         trans_dts = random_timestamps(rng, n)
 
-    _6hr_cnt = rng.poisson(0.3, n).astype(np.int32)
-    _24hr_cnt = rng.poisson(0.5, n).astype(np.int32)
-    decln_amt = np.where(rng.random(n) < 0.95, 0.0, np.round(np.clip(rng.lognormal(2, 0.5, n), 0, 500), 2))
-    spend_ratio = np.round(np.clip(rng.normal(1.0, 0.15, n), 0.3, 2.0), 3)
+    # Sig aggr legit baselines: widen so some legit rows look fraud-ish
+    base_6hr = rng.poisson(0.3, n).astype(np.int32)
+    heavy_sig = rng.random(n) < 0.04  # 4% legit have elevated sig counts
+    heavy_6hr = rng.integers(2, 8, n).astype(np.int32)
+    _6hr_cnt = np.where(heavy_sig, heavy_6hr, base_6hr).astype(np.int32)
+    base_24hr = rng.poisson(0.5, n).astype(np.int32)
+    heavy_24hr = rng.integers(3, 12, n).astype(np.int32)
+    _24hr_cnt = np.where(heavy_sig, heavy_24hr, base_24hr).astype(np.int32)
+    # Decline amounts: 90% zero (was 95%), wider tail
+    decln_amt = np.where(rng.random(n) < 0.90, 0.0, np.round(np.clip(rng.lognormal(2.5, 0.8, n), 0, 1500), 2))
+    # Spend ratio: heavier tail — some legit are big spenders this week
+    base_ratio = rng.normal(1.0, 0.25, n)
+    big_spender = rng.random(n) < 0.04
+    big_ratio = rng.uniform(2.0, 5.0, n)
+    spend_ratio = np.round(np.clip(np.where(big_spender, big_ratio, base_ratio), 0.2, 6.0), 3)
     dispute_mask = rng.random(n) < 0.99
     disp_cnt = np.where(dispute_mask, 0, rng.poisson(1, n) + 1).astype(np.int32)
     disp_amt = np.where(dispute_mask, 0.0, np.round(np.clip(rng.lognormal(3, 0.5, n), 0, 2000), 2))
     apprd_frd = np.zeros(n, dtype=np.int32)
     dcln_frd = np.zeros(n, dtype=np.int32)
     drvd_frd = np.zeros(n, dtype=np.int32)
-    tkn_dvc_cnt = (rng.poisson(1, n) + 1).astype(np.int32)
-    tot_dvc_cnt = (rng.poisson(1.5, n) + 1).astype(np.int32)
+    # Token/device counts: 4% legit are multi-device users (frequent travelers)
+    base_tkn = (rng.poisson(1, n) + 1).astype(np.int32)
+    heavy_tkn = rng.integers(3, 10, n).astype(np.int32)
+    tkn_dvc_cnt = np.where(heavy_sig, heavy_tkn, base_tkn).astype(np.int32)
+    base_tot = (rng.poisson(1.5, n) + 1).astype(np.int32)
+    heavy_tot = rng.integers(5, 18, n).astype(np.int32)
+    tot_dvc_cnt = np.where(heavy_sig, heavy_tot, base_tot).astype(np.int32)
 
     report_mask = rng.random(n) < 0.01
     offsets = rng.integers(1, 30, n)
@@ -839,15 +1022,21 @@ def generate_trans_card_authrzn_sig_tran_aggr(
     del _rpt_series
 
     if fraud_overlay is not None:
-        fm = fraud_overlay["is_fraud"]
-        if fm.any():
-            drvd_frd[fm] = 1
+        # is_fraud drives label fields; signal_mask drives feature overrides
+        is_fraud_mask = fraud_overlay["is_fraud"]
+        sm = fraud_overlay.get("signal_mask")
+        if sm is None or not sm.any():
+            sm = is_fraud_mask
+        if is_fraud_mask.any():
+            drvd_frd[is_fraud_mask] = 1
             dec_ov = fraud_overlay["decision_code"]
-            has_dec = fm & (dec_ov != "")
+            has_dec = is_fraud_mask & (dec_ov != "")
             apprd_frd[has_dec & (dec_ov == "A")] = 1
             dcln_frd[has_dec & (dec_ov == "D")] = 1
-            no_dec = fm & (dec_ov == "")
+            no_dec = is_fraud_mask & (dec_ov == "")
             apprd_frd[no_dec] = 1
+        fm = sm
+        if fm.any():
             q6_mask = fm & (fraud_overlay["sig_v6_hr_queued"] >= 0)
             _6hr_cnt[q6_mask] = fraud_overlay["sig_v6_hr_queued"][q6_mask]
             q24_mask = fm & (fraud_overlay["sig_v24_hr_queued"] >= 0)
