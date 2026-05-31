@@ -225,6 +225,16 @@ def get_train_test_data(fv):
                 print(f"  Capping {n_sentinel} sentinel values in time_since_last_txn_minutes to {TIME_CAP}")
                 df["time_since_last_txn_minutes"] = df["time_since_last_txn_minutes"].clip(upper=TIME_CAP)
 
+    # EXP1: missingness indicators for the 3 null columns. The top-2 fraud
+    # correlates (wkly_sig_trans_spnd_ratio r=0.157, wkly_sig_trans_amt r=0.143)
+    # are 21.9% null (no prior daily aggregate via backward asof-join) — the
+    # missingness itself is fraud-correlated and is destroyed by median impute.
+    # Add binary flags BEFORE imputing so both IF and HGBT see the signal.
+    for df in [X_train, X_test]:
+        for col in IMPUTE_FEATURES:
+            if col in df.columns:
+                df[f"{col}_isnull"] = df[col].isnull().astype(int)
+
     # EDA finding: median imputation for 3 columns with nulls
     nan_train = X_train.isnull().sum()
     nan_test = X_test.isnull().sum()
@@ -281,9 +291,9 @@ def train_model(X_train, y_train=None):
     if y_train is not None and y_train.sum() > 0:
         from sklearn.ensemble import HistGradientBoostingClassifier
 
+        # EXP4: drop IF score features from HGBT input. IF uses max_samples=256
+        # (tiny subsample) so its score is noisy; test whether HGBT needs it.
         X_train_aug = X_train.copy()
-        X_train_aug["if_anomaly_score"] = if_train_scores
-        X_train_aug["if_is_anomaly"] = (if_model.predict(X_train) == -1).astype(int)
         X_train_aug = X_train_aug.replace([np.inf, -np.inf], np.nan)
 
         # Oversample fraud to ~8% (sqrt ratio — best from experiments)
@@ -336,11 +346,9 @@ def evaluate_model(model, X_test, y_true, images_dir):
     # Use HGBT probability as primary score if available
     if hgbt_model is not None:
         X_test_aug = X_test.copy()
-        X_test_aug["if_anomaly_score"] = anomaly_scores
-        X_test_aug["if_is_anomaly"] = (if_model.predict(X_test) == -1).astype(int)
         X_test_aug = X_test_aug.replace([np.inf, -np.inf], np.nan)
         neg_scores = hgbt_model.predict_proba(X_test_aug)[:, 1]
-        print(f"  Using hybrid HGBT+IF scores")
+        print(f"  Using HGBT scores (IF features dropped)")
     else:
         neg_scores = -anomaly_scores
 

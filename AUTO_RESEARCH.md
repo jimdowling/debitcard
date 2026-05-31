@@ -28,7 +28,7 @@ Each experiment runs locally. The training script runs for a **fixed time budget
 - Modify `generate_feature_data.py or compute_derived_features.py`. They are read-only. 
 - Install new packages or add dependencies. You can only use what's already in training-requirements.txt
 
-**The goal is simple: get the lowest f1.** Since the time budget is fixed, you don't need to worry about training time — it's always 5 minutes. Everything is fair game: change the architecture, the optimizer, the hyperparameters, the batch size, the model size. The only constraint is that the code runs without crashing and finishes within the time budget.
+**The goal is simple: get the highest f1.** Since the time budget is fixed, you don't need to worry about training time — it's always 5 minutes. Everything is fair game: change the architecture, the optimizer, the hyperparameters, the batch size, the model size. The only constraint is that the code runs without crashing and finishes within the time budget.
 
 **VRAM** is a soft constraint. Some increase is acceptable for meaningful gains, but it should not blow up dramatically.
 
@@ -93,7 +93,7 @@ c3d4e5f	0.005000 discard change LR to 0.10
 
 ## The experiment loop
 
-The experiment runs on a dedicated branch (e.g. `debitcard/mar5` or `debitcard/mar5-gpu0`).
+The experiment runs on a dedicated branch (e.g. `debitcard/may31`).
 
 LOOP FOREVER:
 
@@ -104,7 +104,7 @@ LOOP FOREVER:
 5. Read out the results from the model registry for the model trained
 6. If a run crashes and if you can't get things to work after more than a few attempts, give up.
 7. Record the results in the model registry
-8. If f1 improved (lower), you "advance" the branch, keeping the git commit
+8. If f1 improved (higher), you "advance" the branch, keeping the git commit
 9. If f1 is equal or worse, you git reset back to where you started
 
 The idea is that you are a completely autonomous researcher trying things out. If they work, keep. If they don't, discard. And you're advancing the branch so that you can iterate. If you feel like you're getting stuck in some way, you can rewind but you should probably do this very very sparingly (if ever).
