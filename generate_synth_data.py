@@ -41,7 +41,7 @@ from synth_utils import (
 # Configuration
 # ---------------------------------------------------------------------------
 
-DEFAULT_TRANS_ROWS = 1_000_000
+DEFAULT_TRANS_ROWS = 5_000_000
 DEFAULT_BATCH_SIZE = 500_000
 
 ALL_TABLES = [
@@ -64,6 +64,7 @@ def get_feature_group_configs():
             "description": "Debit card transaction authorization events with risk scores and fraud signals",
             "primary_key": ["trans_id"],
             "event_time": "trans_dt",
+            #"partitioned_by": ["day"],
             "features": [
                 Feature("trans_id", "bigint", description="Unique transaction identifier"),
                 Feature("crd_num", "string", description="16-digit debit card number identifying the card used"),
@@ -186,6 +187,7 @@ def create_and_insert(
         description=config["description"],
         primary_key=config["primary_key"],
         event_time=config["event_time"],
+        #partitioned_by=config.get("partitioned_by"),
         features=config["features"],
         online_enabled=False,
     )
@@ -207,6 +209,7 @@ def create_and_insert(
                 description=config["description"],
                 primary_key=config["primary_key"],
                 event_time=config["event_time"],
+                #partitioned_by=config.get("partitioned_by"),
                 features=config["features"],
                 online_enabled=False,
             )
