@@ -225,6 +225,16 @@ def get_train_test_data(fv):
                 print(f"  Capping {n_sentinel} sentinel values in time_since_last_txn_minutes to {TIME_CAP}")
                 df["time_since_last_txn_minutes"] = df["time_since_last_txn_minutes"].clip(upper=TIME_CAP)
 
+    # EXP1: missingness indicators for the 3 null columns. The top-2 fraud
+    # correlates (wkly_sig_trans_spnd_ratio r=0.157, wkly_sig_trans_amt r=0.143)
+    # are 21.9% null (no prior daily aggregate via backward asof-join) — the
+    # missingness itself is fraud-correlated and is destroyed by median impute.
+    # Add binary flags BEFORE imputing so both IF and HGBT see the signal.
+    for df in [X_train, X_test]:
+        for col in IMPUTE_FEATURES:
+            if col in df.columns:
+                df[f"{col}_isnull"] = df[col].isnull().astype(int)
+
     # EDA finding: median imputation for 3 columns with nulls
     nan_train = X_train.isnull().sum()
     nan_test = X_test.isnull().sum()
