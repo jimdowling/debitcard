@@ -291,9 +291,9 @@ def train_model(X_train, y_train=None):
     if y_train is not None and y_train.sum() > 0:
         from sklearn.ensemble import HistGradientBoostingClassifier
 
+        # EXP4: drop IF score features from HGBT input. IF uses max_samples=256
+        # (tiny subsample) so its score is noisy; test whether HGBT needs it.
         X_train_aug = X_train.copy()
-        X_train_aug["if_anomaly_score"] = if_train_scores
-        X_train_aug["if_is_anomaly"] = (if_model.predict(X_train) == -1).astype(int)
         X_train_aug = X_train_aug.replace([np.inf, -np.inf], np.nan)
 
         # Oversample fraud to ~8% (sqrt ratio — best from experiments)
@@ -346,11 +346,9 @@ def evaluate_model(model, X_test, y_true, images_dir):
     # Use HGBT probability as primary score if available
     if hgbt_model is not None:
         X_test_aug = X_test.copy()
-        X_test_aug["if_anomaly_score"] = anomaly_scores
-        X_test_aug["if_is_anomaly"] = (if_model.predict(X_test) == -1).astype(int)
         X_test_aug = X_test_aug.replace([np.inf, -np.inf], np.nan)
         neg_scores = hgbt_model.predict_proba(X_test_aug)[:, 1]
-        print(f"  Using hybrid HGBT+IF scores")
+        print(f"  Using HGBT scores (IF features dropped)")
     else:
         neg_scores = -anomaly_scores
 
