@@ -1,8 +1,18 @@
 """
-Fraud Scoring Dashboard — Streamlit app for Hopsworks.
+Debit Card Fraud Detection — Capabilities Dashboard (Streamlit, Hopsworks).
 
-Generates synthetic debit card transactions, scores them with the best
-trained Isolation Forest + HGBT model, and visualizes results.
+Showcases the deployed fraud model end to end:
+  * Loads the BEST `fraud_isolation_forest` model from the Model Registry (by F1).
+  * Generates a fresh batch of synthetic debit card transactions with realistic
+    fraud schemes injected (velocity spikes, card testing, geo/channel anomalies, ...).
+  * Scores them with the exact feature pipeline the model was trained on and
+    compares predictions against injected ground-truth labels.
+  * Visualizes separation, the precision/recall trade-off at an adjustable
+    threshold, per-fraud-scheme detection rates, and the riskiest transactions.
+
+Scoring is *version-robust*: the model input is reindexed to the model's own
+`feature_names_in_`, so the app works whether the registered best model is the
+IF+HGBT baseline or a later variant (e.g. with missingness flags / no IF features).
 """
 
 import os
@@ -17,131 +27,192 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from sklearn.metrics import (
+    average_precision_score,
     confusion_matrix,
     f1_score,
+    precision_recall_curve,
     precision_score,
     recall_score,
     roc_auc_score,
+    roc_curve,
 )
 
 from synth_utils import (
+    DERIVED_FEATURES,
+    IMPUTE_FEATURES,
+    TIME_CAP,
+    TRANS_FEATURES,
     FraudScheme,
     generate_batch,
-    prepare_model_input,
-    score_batch,
 )
 
-# ---------------------------------------------------------------------------
-# Page config
-# ---------------------------------------------------------------------------
+MODEL_NAME = "fraud_isolation_forest"
 
 st.set_page_config(
-    page_title="Fraud Scoring Dashboard",
+    page_title="Debit Card Fraud Detection",
     page_icon="\U0001F6E1",
     layout="wide",
 )
 
+
 # ---------------------------------------------------------------------------
-# Cached model loading
+# Model loading
 # ---------------------------------------------------------------------------
 
-@st.cache_resource(show_spinner="Loading model from Hopsworks...")
+@st.cache_resource(show_spinner="Loading best model from Hopsworks Model Registry...")
 def load_model():
-    """Download the best fraud_isolation_forest model by F1 score."""
+    """Download the best `fraud_isolation_forest` model by F1 score."""
     project = hopsworks.login()
     mr = project.get_model_registry()
-    best = mr.get_best_model("fraud_isolation_forest", metric="f1", direction="max")
+    best = mr.get_best_model(MODEL_NAME, metric="f1", direction="max")
     if best is None:
         return None, None
     model_dir = best.download()
     pkl_path = os.path.join(model_dir, "isolation_forest_model.pkl")
-    model_dict = joblib.load(pkl_path)
-    return model_dict, best
+    return joblib.load(pkl_path), best
+
+
+# ---------------------------------------------------------------------------
+# Feature building + scoring (self-contained, matches train.py exactly)
+# ---------------------------------------------------------------------------
+
+def build_features(derived_df, trans_df):
+    """Reconstruct the model's training-time features from a generated batch.
+
+    Mirrors train.py's get_train_test_data: select FV features, join the raw
+    risk scores, cap the time sentinel, add missingness flags BEFORE imputing,
+    then median-impute. Returns (X_pd, y_true).
+    """
+    feature_cols = [c for c in DERIVED_FEATURES if c in derived_df.columns]
+    X = derived_df.select(["trans_id"] + feature_cols)
+
+    raw_cols = ["trans_id"] + [c for c in TRANS_FEATURES if c in trans_df.columns]
+    X = X.join(trans_df.select(raw_cols), on="trans_id", how="left")
+
+    y_true = (
+        derived_df.select("final_fraud_flag")
+        .get_column("final_fraud_flag")
+        .to_pandas()
+        .astype(int)
+    )
+
+    X_pd = X.drop("trans_id").to_pandas()
+
+    # EDA: cap the 99999 "first transaction" sentinel.
+    if "time_since_last_txn_minutes" in X_pd.columns:
+        X_pd["time_since_last_txn_minutes"] = X_pd["time_since_last_txn_minutes"].clip(upper=TIME_CAP)
+
+    # Missingness flags must be computed BEFORE imputation (model feature).
+    for col in IMPUTE_FEATURES:
+        if col in X_pd.columns:
+            X_pd[f"{col}_isnull"] = X_pd[col].isnull().astype(int)
+
+    # Median imputation for the 3 nullable columns.
+    for col in IMPUTE_FEATURES:
+        if col in X_pd.columns:
+            X_pd[col] = X_pd[col].fillna(X_pd[col].median())
+
+    X_pd = X_pd.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    return X_pd, y_true
+
+
+def score(model_dict, X_pd):
+    """Score with the IF+HGBT model, robust to which features the model expects.
+
+    Returns (fraud_proba, anomaly_scores). `anomaly_scores` is the IF decision
+    function (higher = more normal) when an IF is present, else None.
+    """
+    if_model = model_dict.get("if_model")
+    hgbt = model_dict.get("hgbt_model")
+
+    anomaly_scores = None
+    X_aug = X_pd.copy()
+    if if_model is not None:
+        if_cols = list(getattr(if_model, "feature_names_in_", X_pd.columns))
+        X_if = X_pd.reindex(columns=if_cols, fill_value=0.0)
+        anomaly_scores = if_model.decision_function(X_if)
+        X_aug["if_anomaly_score"] = anomaly_scores
+        X_aug["if_is_anomaly"] = (if_model.predict(X_if) == -1).astype(int)
+
+    if hgbt is not None:
+        hgbt_cols = list(hgbt.feature_names_in_)
+        # Reindex to EXACTLY the columns the HGBT was trained on (drops extras,
+        # fills any the model wants but the batch lacks). This is what makes the
+        # app robust across model versions.
+        X_h = X_aug.reindex(columns=hgbt_cols, fill_value=0.0).replace([np.inf, -np.inf], 0.0)
+        fraud_proba = hgbt.predict_proba(X_h)[:, 1]
+    else:
+        # Fallback: pure isolation forest, higher = more anomalous.
+        fraud_proba = -anomaly_scores
+
+    return fraud_proba, anomaly_scores
+
+
+def best_f1_threshold(y_true, fraud_proba):
+    """Threshold on the PR curve that maximizes F1 (matches train.py eval)."""
+    if y_true.sum() == 0:
+        return 0.5
+    prec, rec, thr = precision_recall_curve(y_true, fraud_proba)
+    f1 = 2 * prec[:-1] * rec[:-1] / (prec[:-1] + rec[:-1] + 1e-10)
+    return float(thr[int(np.argmax(f1))])
 
 
 # ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 
-st.sidebar.title("Fraud Scoring Dashboard")
+st.sidebar.title("\U0001F6E1 Fraud Detection")
+st.sidebar.caption("Live demo of the registered model")
 st.sidebar.markdown("---")
 
 n_transactions = st.sidebar.slider(
-    "Number of Transactions",
-    min_value=100,
-    max_value=10_000,
-    value=1_000,
-    step=100,
-    help="How many synthetic debit card transactions to generate.",
+    "Transactions to generate", 200, 20_000, 2_000, step=200,
+    help="Synthetic debit card authorizations generated with the training-pipeline logic.",
 )
-
 fraud_pct = st.sidebar.slider(
-    "Fraud Card Rate (%)",
-    min_value=0,
-    max_value=50,
-    value=5,
-    step=1,
-    help="Percentage of unique cards that will have fraud patterns injected. "
-         "The actual fraud transaction rate will depend on how many transactions "
-         "each fraud card has.",
+    "Fraud card rate (%)", 0, 40, 8, step=1,
+    help="Share of unique cards that get a fraud scheme injected.",
 )
+seed = st.sidebar.number_input("Random seed", 0, 999_999, 42)
+generate_btn = st.sidebar.button("Generate & Score", type="primary", use_container_width=True)
 
-seed = st.sidebar.number_input(
-    "Random Seed",
-    min_value=0,
-    max_value=999999,
-    value=42,
-    help="Set for reproducible results. Change for a different random batch.",
-)
-
-generate_btn = st.sidebar.button(
-    "Generate & Score",
-    type="primary",
-    use_container_width=True,
-)
-
-# Model info in sidebar
 st.sidebar.markdown("---")
-st.sidebar.subheader("Model Info")
-
+st.sidebar.subheader("Registered model")
 model_dict, model_meta = load_model()
-
 if model_meta is not None:
-    metrics = model_meta.training_metrics or {}
-    st.sidebar.metric("Model Version", model_meta.version)
-    st.sidebar.metric("F1 Score", f"{metrics.get('f1', 0):.4f}")
-    col_a, col_b = st.sidebar.columns(2)
-    col_a.metric("Precision", f"{metrics.get('precision', 0):.4f}")
-    col_b.metric("Recall", f"{metrics.get('recall', 0):.4f}")
-    if "roc_auc" in metrics:
-        st.sidebar.metric("ROC AUC", f"{metrics.get('roc_auc', 0):.4f}")
+    m = model_meta.training_metrics or {}
+    st.sidebar.metric("Version", model_meta.version)
+    c1, c2 = st.sidebar.columns(2)
+    c1.metric("F1 (test)", f"{m.get('f1', 0):.3f}")
+    c2.metric("ROC AUC", f"{m.get('roc_auc', 0):.3f}")
+    c3, c4 = st.sidebar.columns(2)
+    c3.metric("Precision", f"{m.get('precision', 0):.3f}")
+    c4.metric("Recall", f"{m.get('recall', 0):.3f}")
+    n_feats = len(getattr(model_dict.get("hgbt_model"), "feature_names_in_", []))
+    st.sidebar.caption(f"IF + HistGradientBoosting · {n_feats} features")
 else:
-    st.sidebar.error("No model found. Train a model first (run train.py).")
+    st.sidebar.error("No model found — run train.py first.")
 
 # ---------------------------------------------------------------------------
-# Main content
+# Header
 # ---------------------------------------------------------------------------
 
-st.title("Debit Card Fraud Scoring Dashboard")
+st.title("Debit Card Fraud Detection — Capabilities Dashboard")
 st.markdown(
-    "Generate batches of synthetic debit card transactions, score them with "
-    "the trained Isolation Forest + HGBT model, and compare predictions against "
-    "injected ground truth fraud labels."
+    "This dashboard runs the **best registered fraud model** against freshly generated "
+    "debit card transactions with known fraud injected, so you can see exactly how well "
+    "it separates fraud from legitimate activity — and where it struggles."
 )
 
 if model_dict is None:
-    st.error(
-        "No trained model found in the Hopsworks Model Registry. "
-        "Please run `python3 train.py` first."
-    )
+    st.error("No trained model found in the Model Registry. Run `python3 train.py` first.")
     st.stop()
 
 # ---------------------------------------------------------------------------
-# Generate & Score
+# Run
 # ---------------------------------------------------------------------------
 
 if generate_btn:
-    # --- Step 1: Generate ---
     with st.spinner(f"Generating {n_transactions:,} transactions ({fraud_pct}% fraud cards)..."):
         t0 = time.time()
         batch = generate_batch(n_transactions, fraud_pct, seed=int(seed))
@@ -151,79 +222,76 @@ if generate_btn:
     trans_df = batch["trans_df"]
     fraud_overlay = batch["fraud_overlay"]
 
-    # --- Step 2: Prepare & Score ---
-    with st.spinner("Scoring with IF+HGBT model..."):
+    with st.spinner("Scoring with the IF + HGBT model..."):
         t0 = time.time()
-        X_pd, ground_truth = prepare_model_input(derived_df, trans_df)
-        scoring = score_batch(model_dict, X_pd, ground_truth)
+        X_pd, y_true = build_features(derived_df, trans_df)
+        fraud_proba, anomaly_scores = score(model_dict, X_pd)
         score_time = time.time() - t0
 
-    results_df = scoring["results_df"]
-    y_pred = scoring["y_pred"]
-    y_true = scoring["y_true"]
+    y_true = y_true.values if hasattr(y_true, "values") else np.asarray(y_true)
+    n_total = len(fraud_proba)
+    n_actual_fraud = int(y_true.sum())
 
-    # =====================================================================
-    # Display Results
-    # =====================================================================
-
-    # --- Timing ---
     st.caption(
-        f"Generated in {gen_time:.1f}s | Scored in {score_time:.1f}s | "
-        f"Threshold: {scoring['threshold']:.4f}"
+        f"Generated {n_total:,} txns in {gen_time:.1f}s · scored in {score_time:.2f}s "
+        f"({n_total / max(score_time, 1e-6):,.0f} txns/s)"
     )
 
-    # --- Summary Metrics ---
-    st.subheader("Summary")
-    n_total = len(results_df)
-    n_pred_fraud = int(y_pred.sum())
-    n_actual_fraud = int(y_true.sum())
-    n_correct = int((y_pred == y_true).sum())
+    # --- Threshold control ---
+    default_thr = best_f1_threshold(y_true, fraud_proba)
+    st.markdown("#### Decision threshold")
+    tcol1, tcol2 = st.columns([3, 1])
+    threshold = tcol1.slider(
+        "Flag a transaction as fraud when its probability ≥ threshold",
+        0.0, 1.0, float(round(default_thr, 3)), step=0.005,
+    )
+    tcol2.metric("F1-optimal", f"{default_thr:.3f}")
+    y_pred = (fraud_proba >= threshold).astype(int)
 
-    mc1, mc2, mc3, mc4, mc5 = st.columns(5)
-    mc1.metric("Total Transactions", f"{n_total:,}")
-    mc2.metric("Predicted Fraud", f"{n_pred_fraud:,}", delta=f"{100*n_pred_fraud/n_total:.1f}%")
-    mc3.metric("Actual Fraud", f"{n_actual_fraud:,}", delta=f"{100*n_actual_fraud/n_total:.1f}%")
+    # --- Headline metrics ---
+    st.subheader("Performance at the selected threshold")
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Transactions", f"{n_total:,}")
+    k2.metric("Flagged fraud", f"{int(y_pred.sum()):,}", delta=f"{100*y_pred.mean():.2f}%")
+    k3.metric("Actual fraud", f"{n_actual_fraud:,}", delta=f"{100*n_actual_fraud/n_total:.2f}%")
     if n_actual_fraud > 0:
-        mc4.metric("F1 Score", f"{f1_score(y_true, y_pred, zero_division=0):.4f}")
-        mc5.metric("Accuracy", f"{100*n_correct/n_total:.1f}%")
+        k4.metric("Precision", f"{precision_score(y_true, y_pred, zero_division=0):.3f}")
+        k5.metric("Recall", f"{recall_score(y_true, y_pred, zero_division=0):.3f}")
     else:
-        mc4.metric("F1 Score", "N/A (no fraud)")
-        mc5.metric("Accuracy", f"{100*n_correct/n_total:.1f}%")
+        k4.metric("Precision", "N/A")
+        k5.metric("Recall", "N/A")
 
-    # --- Precision / Recall / AUC ---
     if n_actual_fraud > 0:
-        det1, det2, det3 = st.columns(3)
-        det1.metric("Precision", f"{precision_score(y_true, y_pred, zero_division=0):.4f}")
-        det2.metric("Recall", f"{recall_score(y_true, y_pred, zero_division=0):.4f}")
+        r1, r2, r3 = st.columns(3)
+        r1.metric("F1 score", f"{f1_score(y_true, y_pred, zero_division=0):.3f}")
         try:
-            auc_val = roc_auc_score(y_true, scoring["fraud_proba"])
-            det3.metric("ROC AUC", f"{auc_val:.4f}")
+            r2.metric("ROC AUC", f"{roc_auc_score(y_true, fraud_proba):.3f}")
+            r3.metric("Avg precision", f"{average_precision_score(y_true, fraud_proba):.3f}")
         except ValueError:
-            det3.metric("ROC AUC", "N/A")
+            pass
 
-    # --- Charts row ---
-    st.subheader("Score Distribution")
-    chart_col1, chart_col2 = st.columns(2)
+    # --- Charts ---
+    st.subheader("How well does the model separate fraud?")
+    cc1, cc2 = st.columns(2)
 
-    with chart_col1:
+    with cc1:
         fig, ax = plt.subplots(figsize=(7, 4))
-        normal_scores = results_df.loc[results_df["actual_fraud"] == 0, "fraud_probability"]
-        fraud_scores = results_df.loc[results_df["actual_fraud"] == 1, "fraud_probability"]
-        if len(normal_scores) > 0:
-            ax.hist(normal_scores, bins=50, alpha=0.7, label="Legit", color="steelblue", density=True)
-        if len(fraud_scores) > 0:
-            ax.hist(fraud_scores, bins=50, alpha=0.7, label="Fraud", color="salmon", density=True)
-        ax.axvline(scoring["threshold"], color="red", linestyle="--", linewidth=1.5,
-                    label=f"Threshold ({scoring['threshold']:.3f})")
-        ax.set_xlabel("Fraud Probability Score")
+        legit = fraud_proba[y_true == 0]
+        fraud = fraud_proba[y_true == 1]
+        if len(legit):
+            ax.hist(legit, bins=50, alpha=0.7, label="Legitimate", color="steelblue", density=True)
+        if len(fraud):
+            ax.hist(fraud, bins=50, alpha=0.7, label="Fraud", color="salmon", density=True)
+        ax.axvline(threshold, color="red", linestyle="--", linewidth=1.5, label=f"Threshold ({threshold:.3f})")
+        ax.set_xlabel("Fraud probability")
         ax.set_ylabel("Density")
-        ax.set_title("Score Distribution by Ground Truth")
+        ax.set_title("Score distribution by ground truth")
         ax.legend()
         plt.tight_layout()
         st.pyplot(fig)
         plt.close()
 
-    with chart_col2:
+    with cc2:
         if n_actual_fraud > 0:
             fig, ax = plt.subplots(figsize=(6, 4))
             cm = confusion_matrix(y_true, y_pred)
@@ -231,121 +299,120 @@ if generate_btn:
             for i in range(2):
                 for j in range(2):
                     ax.text(j, i, f"{cm[i, j]:,}", ha="center", va="center",
-                            fontsize=14, color="white" if cm[i, j] > cm.max()/2 else "black")
-            ax.set_xticks([0, 1])
-            ax.set_yticks([0, 1])
-            ax.set_xticklabels(["Normal", "Fraud"])
-            ax.set_yticklabels(["Normal", "Fraud"])
-            ax.set_xlabel("Predicted")
-            ax.set_ylabel("Actual")
-            ax.set_title("Confusion Matrix")
-            plt.colorbar(im, ax=ax)
+                            fontsize=14, color="white" if cm[i, j] > cm.max() / 2 else "black")
+            ax.set_xticks([0, 1]); ax.set_yticks([0, 1])
+            ax.set_xticklabels(["Legit", "Fraud"]); ax.set_yticklabels(["Legit", "Fraud"])
+            ax.set_xlabel("Predicted"); ax.set_ylabel("Actual")
+            ax.set_title("Confusion matrix")
             plt.tight_layout()
             st.pyplot(fig)
             plt.close()
         else:
-            st.info("No fraud injected — confusion matrix not applicable.")
+            st.info("No fraud injected — set the fraud rate above 0% to see detection metrics.")
 
-    # --- Fraud scheme breakdown ---
+    # --- ROC + PR curves ---
+    if n_actual_fraud > 0:
+        pc1, pc2 = st.columns(2)
+        with pc1:
+            fpr, tpr, _ = roc_curve(y_true, fraud_proba)
+            fig, ax = plt.subplots(figsize=(6, 4))
+            ax.plot(fpr, tpr, color="steelblue", lw=2, label=f"AUC={roc_auc_score(y_true, fraud_proba):.3f}")
+            ax.plot([0, 1], [0, 1], "k--", lw=1)
+            ax.set_xlabel("False positive rate"); ax.set_ylabel("True positive rate")
+            ax.set_title("ROC curve"); ax.legend()
+            plt.tight_layout(); st.pyplot(fig); plt.close()
+        with pc2:
+            prec, rec, _ = precision_recall_curve(y_true, fraud_proba)
+            fig, ax = plt.subplots(figsize=(6, 4))
+            ax.plot(rec, prec, color="darkorange", lw=2,
+                    label=f"AP={average_precision_score(y_true, fraud_proba):.3f}")
+            ax.axhline(n_actual_fraud / n_total, color="gray", linestyle="--", lw=1, label="Base rate")
+            ax.set_xlabel("Recall"); ax.set_ylabel("Precision")
+            ax.set_title("Precision-Recall curve"); ax.legend()
+            plt.tight_layout(); st.pyplot(fig); plt.close()
+
+    # --- Per-scheme detection ---
     if fraud_overlay is not None and fraud_overlay["is_fraud"].sum() > 0:
-        st.subheader("Fraud Scheme Breakdown")
+        st.subheader("Detection rate by fraud scheme")
         scheme_arr = fraud_overlay["scheme"]
-        is_fraud_arr = fraud_overlay["is_fraud"]
-
-        # Build scheme-level stats: how many of each scheme, and detection rate
-        scheme_data = []
+        rows = []
         for scheme in FraudScheme:
             mask = scheme_arr == scheme.value
-            n_scheme = int(mask.sum())
-            if n_scheme == 0:
+            idx = np.where(mask)[0]
+            idx = idx[idx < len(y_pred)]
+            if len(idx) == 0:
                 continue
-            # Map overlay indices to results_df rows (they're aligned by position)
-            # The derived_df may have fewer rows due to dedup, but overlay is same length as n_transactions
-            scheme_indices = np.where(mask)[0]
-            # Only count indices within bounds of results
-            valid_idx = scheme_indices[scheme_indices < len(y_pred)]
-            n_detected = int(y_pred[valid_idx].sum()) if len(valid_idx) > 0 else 0
-            detection_rate = n_detected / len(valid_idx) if len(valid_idx) > 0 else 0.0
-            scheme_data.append({
-                "Scheme": scheme.value.replace("_", " ").title(),
-                "Fraud Txns": n_scheme,
-                "Detected": n_detected,
-                "Detection Rate": f"{detection_rate:.0%}",
+            detected = int(y_pred[idx].sum())
+            rows.append({
+                "Fraud scheme": scheme.value.replace("_", " ").title(),
+                "Fraud txns": len(idx),
+                "Detected": detected,
+                "Detection rate": detected / len(idx),
             })
-
-        if scheme_data:
+        if rows:
+            sdf = pd.DataFrame(rows).sort_values("Detection rate", ascending=False)
             st.dataframe(
-                pd.DataFrame(scheme_data),
-                use_container_width=True,
-                hide_index=True,
+                sdf, use_container_width=True, hide_index=True,
+                column_config={
+                    "Detection rate": st.column_config.ProgressColumn(
+                        "Detection rate", format="%.0f%%", min_value=0, max_value=1,
+                    ),
+                },
             )
 
-    # --- Transaction detail table ---
-    st.subheader("Transaction Details")
+    # --- Riskiest transactions ---
+    st.subheader("Transaction-level scores")
+    table = pd.DataFrame({
+        "trans_id": derived_df.get_column("trans_id").to_list()[:n_total],
+        "crd_num": trans_df.get_column("crd_num").to_list()[:n_total],
+        "amount": trans_df.get_column("trans_amt").to_list()[:n_total],
+        "fraud_probability": fraud_proba,
+        "predicted": np.where(y_pred == 1, "FRAUD", "Legit"),
+        "actual": np.where(y_true == 1, "FRAUD", "Legit"),
+    })
+    table["outcome"] = np.select(
+        [(table.predicted == "FRAUD") & (table.actual == "FRAUD"),
+         (table.predicted == "FRAUD") & (table.actual == "Legit"),
+         (table.predicted == "Legit") & (table.actual == "FRAUD")],
+        ["true positive", "false positive", "missed (false negative)"],
+        default="true negative",
+    )
 
-    # Build display table
-    display_df = results_df.copy()
-    display_df.insert(0, "trans_id", derived_df.get_column("trans_id").to_list()[:len(display_df)])
-    display_df.insert(1, "trans_amt", trans_df.get_column("trans_amt").to_list()[:len(display_df)])
-    display_df.insert(2, "crd_num", trans_df.get_column("crd_num").to_list()[:len(display_df)])
-    display_df["predicted_fraud"] = display_df["predicted_fraud"].map({0: "Normal", 1: "FRAUD"})
-    display_df["actual_fraud"] = display_df["actual_fraud"].map({0: "Normal", 1: "FRAUD"})
-    display_df["correct"] = display_df["predicted_fraud"] == display_df["actual_fraud"]
+    fcol1, fcol2 = st.columns(2)
+    view = fcol1.selectbox("Show", ["All", "Flagged fraud", "Actual fraud", "Misclassified"])
+    n_show = fcol2.slider("Rows", 20, 500, 100, step=20)
 
-    # Filters
-    filter_col1, filter_col2 = st.columns(2)
-    with filter_col1:
-        show_filter = st.selectbox(
-            "Show", ["All", "Predicted Fraud Only", "Actual Fraud Only", "Misclassified Only"]
-        )
-    with filter_col2:
-        sort_by = st.selectbox("Sort by", ["fraud_probability", "anomaly_score", "trans_amt", "trans_id"])
+    filtered = table
+    if view == "Flagged fraud":
+        filtered = table[table.predicted == "FRAUD"]
+    elif view == "Actual fraud":
+        filtered = table[table.actual == "FRAUD"]
+    elif view == "Misclassified":
+        filtered = table[table.predicted != table.actual]
 
-    filtered = display_df.copy()
-    if show_filter == "Predicted Fraud Only":
-        filtered = filtered[filtered["predicted_fraud"] == "FRAUD"]
-    elif show_filter == "Actual Fraud Only":
-        filtered = filtered[filtered["actual_fraud"] == "FRAUD"]
-    elif show_filter == "Misclassified Only":
-        filtered = filtered[~filtered["correct"]]
-
-    ascending = sort_by in ["anomaly_score"]  # lower anomaly score = more anomalous
-    filtered = filtered.sort_values(sort_by, ascending=ascending)
-
+    filtered = filtered.sort_values("fraud_probability", ascending=False).head(n_show)
     st.dataframe(
-        filtered.drop(columns=["correct"]).head(500),
-        use_container_width=True,
-        hide_index=True,
+        filtered, use_container_width=True, hide_index=True,
         column_config={
             "fraud_probability": st.column_config.ProgressColumn(
-                "Fraud Prob", format="%.3f", min_value=0, max_value=1,
-            ),
-            "trans_amt": st.column_config.NumberColumn("Amount ($)", format="$%.2f"),
+                "Fraud prob", format="%.3f", min_value=0, max_value=1),
+            "amount": st.column_config.NumberColumn("Amount", format="$%.2f"),
         },
     )
 
-    if len(filtered) > 500:
-        st.caption(f"Showing first 500 of {len(filtered):,} rows.")
-
 else:
-    # Welcome state
-    st.info(
-        "Configure the batch parameters in the sidebar, then click "
-        "**Generate & Score** to create and evaluate synthetic transactions."
+    st.info("Set the batch parameters in the sidebar, then click **Generate & Score**.")
+    st.markdown(
+        """
+        ### What this demonstrates
+        1. **Generate** — synthetic debit card authorizations using the same logic as the
+           training pipeline, with realistic fraud schemes injected (velocity spikes, card
+           testing, geo/channel inconsistency, amount/time anomalies, high decline ratios).
+        2. **Engineer** — the exact feature set the model was trained on (risk-score
+           interactions, rolling-window velocity, missingness flags for sparse aggregates, ...).
+        3. **Score** — the IF + HistGradientBoosting model produces a fraud probability per
+           transaction; an adjustable threshold turns it into a flag.
+        4. **Evaluate** — predictions are compared to the injected ground truth to show
+           precision, recall, F1, ROC/PR curves, and per-scheme detection rates.
+        """
     )
-
-    st.markdown("### How it works")
-    st.markdown("""
-1. **Generate** — Creates synthetic debit card transactions using the same generation
-   logic as the training pipeline, with realistic fraud schemes (velocity spikes,
-   card testing, geographic anomalies, etc.)
-
-2. **Compute Features** — Derives 37 engineered features (rolling windows, risk scores,
-   channel flags, cross-table ratios) matching the training feature view.
-
-3. **Score** — Runs the IF+HGBT hybrid model to produce fraud probability scores,
-   then applies an optimized threshold to classify each transaction.
-
-4. **Evaluate** — Compares model predictions against the injected ground truth
-   fraud labels to measure precision, recall, and F1.
-""")
