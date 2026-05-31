@@ -63,8 +63,8 @@ def main():
             base_environment_name=BASE_ENV_NAME,
         )
         print(f"  Environment '{ENV_NAME}' created.")
-        print("Installing requirements...")
-        env.install_requirements(REQUIREMENTS_PATH)
+        print("Installing requirements (this takes a couple of minutes)...")
+        env.install_requirements(REQUIREMENTS_PATH, await_installation=True)
         print("  Requirements installed.")
     else:
         print(f"Environment '{ENV_NAME}' already exists, skipping requirements install.")
