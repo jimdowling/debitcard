@@ -1,3 +1,4 @@
 commit	f1	status	description
 108584d	0.845411	keep	baseline (IF+HGBT hybrid, median-impute, sqrt-oversample)
 be5z7gy	0.841558	discard	EXP3: lr0.05/iter900 stronger boosting (overfit, AP 0.895->0.859)
+14bd81d	0.864865	keep	EXP4: drop noisy IF features from HGBT (AP 0.895->0.904, simpler+faster)
