@@ -157,6 +157,42 @@ def generate_tick(universe: dict, n: int, fraud_rate: float,
     return df
 
 
+def _connect():
+    """(Re)login to Hopsworks and (re)acquire the online FG + a fresh multi-part
+    writer. Used both on startup and to recover from transient Kafka/metadata
+    failures or to proactively refresh a long-lived connection."""
+    import hopsworks
+
+    project = hopsworks.login()
+    fs = project.get_feature_store()
+    cfg = get_feature_group_configs()["trans_crd_authrztn"]
+    fg = fs.get_or_create_feature_group(
+        name=ONLINE_FG_NAME,
+        version=1,
+        description="Real-time debit card authorizations (online/streaming source). "
+                    "Same schema as trans_crd_authrztn; fed ~10 tx/s by stream_producer.py.",
+        primary_key=cfg["primary_key"],
+        event_time=cfg["event_time"],
+        features=cfg["features"],
+        online_enabled=True,
+        stream=True,
+        statistics_config=False,
+    )
+    writer = fg.multi_part_insert()  # FeatureGroupWriter; never starts materialization
+    return project, fs, fg, writer
+
+
+def _reconnect(fg):
+    """Best-effort finalize of the current multi-part writer, then a clean
+    reconnect. Returns the new (project, fs, fg, writer)."""
+    try:
+        if fg is not None:
+            fg.finalize_multi_part_insert()
+    except Exception as fe:
+        print(f"  (ignored finalize error during reconnect: {type(fe).__name__})")
+    return _connect()
+
+
 def run(args):
     rng = np.random.default_rng(args.seed)
     print(f"Building fixed entity universe ({args.cards:,} cards)...")
@@ -185,66 +221,86 @@ def run(args):
         print(df.select(cols).head(5))
         return
 
-    import hopsworks
-
     print("Connecting to Hopsworks...")
-    project = hopsworks.login()
-    fs = project.get_feature_store()
+    project, fs, fg, writer = _connect()
     print(f"  Project: {project.name}  Feature store: {fs.name}")
-
-    # Online/streaming version of the trans_crd_authrztn schema. Reuse the exact
-    # Feature list, primary_key and event_time from the batch generator's config.
-    cfg = get_feature_group_configs()["trans_crd_authrztn"]
-    fg = fs.get_or_create_feature_group(
-        name=ONLINE_FG_NAME,
-        version=1,
-        description="Real-time debit card authorizations (online/streaming source). "
-                    "Same schema as trans_crd_authrztn; fed ~10 tx/s by stream_producer.py.",
-        primary_key=cfg["primary_key"],
-        event_time=cfg["event_time"],
-        features=cfg["features"],
-        online_enabled=True,
-        stream=True,
-        statistics_config=False,
-    )
     print(f"  Feature group '{ONLINE_FG_NAME}' ready. Online topic: {fg._online_topic_name}")
 
     interval = 1.0  # one tick per second; each tick emits `rate` rows
     deadline = time.time() + args.duration_secs if args.duration_secs > 0 else None
+    relogin_interval = args.relogin_mins * 60
     total_rows = 0
     total_ticks = 0
+    dropped_ticks = 0
     started = time.time()
     last_log = started
+    last_relogin = started
 
     print(f"Producing ~{args.rate} tx/s into '{ONLINE_FG_NAME}' "
-          f"(fraud_rate={args.fraud_rate}, duration={'forever' if deadline is None else f'{args.duration_secs}s'})...")
+          f"(fraud_rate={args.fraud_rate}, duration={'forever' if deadline is None else f'{args.duration_secs}s'}, "
+          f"relogin every {args.relogin_mins}m, max_retries={args.max_retries})...")
 
-    # One multi-part-insert context for the whole run: efficient small-batch writes,
-    # and crucially this path never starts an offline materialization job.
-    with fg.multi_part_insert() as writer:
-        while deadline is None or time.time() < deadline:
-            tick_start = time.time()
-            df = generate_tick(universe, args.rate, args.fraud_rate, rng, trans_id)
-            trans_id += args.rate
-            writer.insert(df)
+    while deadline is None or time.time() < deadline:
+        tick_start = time.time()
+
+        # Proactive periodic reconnect to refresh a long-lived Kafka/API connection
+        # before it goes stale (the root cause of the earlier ~1h transport failure).
+        if time.time() - last_relogin >= relogin_interval:
+            print(f"  [{time.time() - started:6.0f}s] proactive re-login (refresh connection)...")
+            project, fs, fg, writer = _reconnect(fg)
+            last_relogin = time.time()
+
+        df = generate_tick(universe, args.rate, args.fraud_rate, rng, trans_id)
+        trans_id += args.rate
+
+        # Insert with retry + backoff; rebuild the connection/writer on failure so a
+        # transient Kafka/metadata blip cannot kill a 24x7 producer.
+        inserted = False
+        for attempt in range(args.max_retries):
+            try:
+                writer.insert(df)
+                inserted = True
+                break
+            except Exception as e:
+                backoff = min(2 ** attempt, 30)
+                print(f"  insert failed (attempt {attempt + 1}/{args.max_retries}): "
+                      f"{type(e).__name__}: {str(e)[:120]} -> reconnecting in {backoff}s")
+                time.sleep(backoff)
+                try:
+                    project, fs, fg, writer = _reconnect(fg)
+                    last_relogin = time.time()
+                except Exception as ce:
+                    print(f"  reconnect failed: {type(ce).__name__}: {str(ce)[:120]}")
+
+        if inserted:
             total_rows += args.rate
             total_ticks += 1
+        else:
+            # Give up on this tick's rows rather than crash; keep the job alive.
+            dropped_ticks += 1
+            print(f"  WARNING: dropped tick after {args.max_retries} failed attempts "
+                  f"(total dropped: {dropped_ticks}).")
 
-            now = time.time()
-            if now - last_log >= 10.0:
-                elapsed = now - started
-                print(f"  [{elapsed:6.0f}s] ticks={total_ticks} rows={total_rows:,} "
-                      f"avg={total_rows / elapsed:.1f} rows/s")
-                last_log = now
+        now = time.time()
+        if now - last_log >= 10.0:
+            elapsed = now - started
+            print(f"  [{elapsed:6.0f}s] ticks={total_ticks} rows={total_rows:,} "
+                  f"avg={total_rows / elapsed:.1f} rows/s dropped={dropped_ticks}")
+            last_log = now
 
-            # Pace to hold ~1 tick/sec.
-            sleep_for = interval - (time.time() - tick_start)
-            if sleep_for > 0:
-                time.sleep(sleep_for)
+        # Pace to hold ~1 tick/sec.
+        sleep_for = interval - (time.time() - tick_start)
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+    try:
+        fg.finalize_multi_part_insert()
+    except Exception:
+        pass
 
     elapsed = time.time() - started
     print(f"\nDone. Wrote {total_rows:,} rows in {total_ticks} ticks "
-          f"({total_rows / elapsed:.1f} rows/s) to '{ONLINE_FG_NAME}'.")
+          f"({total_rows / elapsed:.1f} rows/s, {dropped_ticks} dropped) to '{ONLINE_FG_NAME}'.")
     print("No materialization job was triggered (online-only by design).")
 
 
@@ -259,6 +315,10 @@ def main():
     p.add_argument("--cards", type=int, default=5_000,
                    help="Size of the fixed card universe. Default 5000.")
     p.add_argument("--seed", type=int, default=42, help="Random seed. Default 42.")
+    p.add_argument("--relogin-mins", type=int, default=30,
+                   help="Proactively re-login / refresh the connection every N minutes. Default 30.")
+    p.add_argument("--max-retries", type=int, default=5,
+                   help="Per-tick insert retries (with backoff + reconnect) before dropping the tick. Default 5.")
     p.add_argument("--dry-run", action="store_true",
                    help="Generate 3 ticks and print samples; no Hopsworks connection/writes.")
     args = p.parse_args()
