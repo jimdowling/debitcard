@@ -15,8 +15,10 @@ import hopsworks
 
 
 APP_NAME = "fraud_scoring_dashboard"
-# Path within HopsFS — the project directory where the files already live
-APP_PATH = "Users/meb10000/debitcard/app.py"
+# Paths within HopsFS — the project directory where the files already live.
+# app.py adds ../utils to sys.path at startup so it can import synth_utils from
+# its sibling src/utils directory (the full src/ tree is present on HopsFS).
+APP_PATH = "Users/meb10000/debitcard/src/inference/app.py"
 REQUIREMENTS_PATH = "Users/meb10000/debitcard/app-requirements.txt"
 ENV_NAME = "debit"
 BASE_ENV_NAME = "python-app-pipeline"

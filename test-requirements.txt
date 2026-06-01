@@ -1,0 +1,6 @@
+pytest
+polars
+numpy
+# Optional: install to actually execute the Great Expectations suite attached to
+# fraud_derived_features (the suite is still stored as a contract without it).
+# great-expectations
