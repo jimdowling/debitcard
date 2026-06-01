@@ -15,7 +15,9 @@ Run:  python3 deploy_jobs.py
 
 import hopsworks
 
-HDFS_DIR = "hdfs:///Projects/visa/Users/meb10000/debitcard"
+# HDFS project directory holding this repo. Derived from the live project name at
+# runtime (set in main()) so the script is not pinned to one project.
+HDFS_DIR = None
 
 # Repo-relative locations of the program files after the src/ reorganization.
 # The job `files` mechanism co-locates these flat next to the appPath at runtime,
@@ -31,7 +33,10 @@ def p(relpath):
 
 
 def main():
+    global HDFS_DIR
     project = hopsworks.login()
+    HDFS_DIR = f"hdfs:///Projects/{project.name}/Users/meb10000/debitcard"
+    print(f"Project: {project.name}  HDFS dir: {HDFS_DIR}")
     ja = project.get_job_api()
 
     # --- 1. Producer (PYTHON, 24x7) -------------------------------------------
@@ -51,7 +56,7 @@ def main():
     # Fixed allocation for a long-running streaming query (no dynamic scaling).
     streaming["spark.dynamicAllocation.enabled"] = False
     streaming["spark.executor.instances"] = 1
-    streaming["spark.executor.memory"] = 4096
+    streaming["spark.executor.memory"] = 3072
     ja.create_job("debitcard_streaming_aggr", streaming)
 
     # --- 3. Batch baseline features (PYTHON, scheduled) -----------------------

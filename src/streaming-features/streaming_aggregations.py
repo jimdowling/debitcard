@@ -212,9 +212,18 @@ def main():
     args = p.parse_args()
 
     spark = build_spark("debitcard_streaming_aggr")
+    # This stream is low-volume (~10 rows/s). The Spark default of 200 shuffle
+    # partitions creates ~200 near-empty tasks AND 200 state-store partitions that
+    # are committed every micro-batch (~10s of commitTime), driving batch latency
+    # to ~19s on a single executor core. Match partitions to the data volume / one
+    # core so the stateful aggregation commits a handful of partitions instead.
+    # NOTE: a stateful query pins this count in its checkpoint, so the checkpoint
+    # dir below is versioned (_p4) to let the new value take effect on restart.
+    spark.conf.set("spark.sql.shuffle.partitions", "4")
     project = hopsworks.login()
     fs = project.get_feature_store()
-    print(f"Project: {project.name}  Feature store: {fs.name}")
+    print(f"Project: {project.name}  Feature store: {fs.name}  "
+          f"shuffle.partitions={spark.conf.get('spark.sql.shuffle.partitions')}")
 
     src_fg, out = build_stream(spark, fs, args)
 
@@ -234,7 +243,9 @@ def main():
         parents=[src_fg],
     )
 
-    ckpt = f"/Projects/{project.name}/Resources/{OUTPUT_FG_NAME}_v1_checkpoint"
+    # _p4 marks the 4-shuffle-partition layout; a fresh checkpoint is required
+    # because the prior run committed state with 200 partitions.
+    ckpt = f"/Projects/{project.name}/Resources/{OUTPUT_FG_NAME}_v1_p4_checkpoint"
     print(f"Starting streaming query (window={args.window_minutes}m, "
           f"watermark={args.watermark_minutes}m). Checkpoint: {ckpt}")
 

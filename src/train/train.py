@@ -308,13 +308,20 @@ def train_model(X_train, y_train=None):
         print(f"  Oversampled: {len(X_oversampled):,} rows ({y_oversampled.mean():.2%} fraud)")
 
         start = time.time()
+        # EXP8: enable early stopping so the booster picks its own optimal
+        # iteration count via internal validation instead of a fixed 500 — a
+        # principled regularizer that should stop at the generalization optimum
+        # (raised max_iter ceiling so early stopping, not the cap, decides).
         hgbt_model = HistGradientBoostingClassifier(
-            max_iter=500,
+            max_iter=1000,
             max_depth=6,
             learning_rate=0.1,
             min_samples_leaf=20,
             l2_regularization=0.1,
             max_bins=128,
+            early_stopping=True,
+            validation_fraction=0.1,
+            n_iter_no_change=20,
             random_state=RANDOM_STATE,
         )
         hgbt_model.fit(X_oversampled, y_oversampled)
