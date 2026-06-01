@@ -14,6 +14,16 @@ Usage:
     python3 compute_derived_features.py --dry-run    # compute + print samples, skip insertion
 """
 
+# --- make sibling src/ dirs importable. Works both locally (the src/ tree is
+#     present) and on Hopsworks, where jobs co-locate dependency files flat at
+#     runtime (the loop then finds nothing and is a harmless no-op). ---
+import os as _os, sys as _sys
+_SRC = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+for _d in ("utils", "batch-features", "streaming-features", "train", "inference"):
+    _p = _os.path.join(_SRC, _d)
+    if _os.path.isdir(_p) and _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import argparse
 import gc
 import time
@@ -22,6 +32,8 @@ import polars as pl
 
 import hopsworks
 from hsfs.feature import Feature
+from hsfs.expectation_suite import ExpectationSuite
+from hsfs.core.constants import HAS_GREAT_EXPECTATIONS
 
 from synth_utils import (
     compute_account_risk_profile,
@@ -134,6 +146,52 @@ FRAUD_DERIVED_FEATURES_CONFIG = {
 
 
 # ---------------------------------------------------------------------------
+# Data validation (Great Expectations)
+# ---------------------------------------------------------------------------
+
+def build_completeness_expectation_suite(expected_row_count: int) -> ExpectationSuite:
+    """Great Expectations suite asserting fraud_derived_features has no missing
+    rows relative to its trans_crd_authrztn source.
+
+    fraud_derived_features is 1:1 with trans_crd_authrztn (shared PK trans_id), so
+    a correct run produces exactly one derived row per source transaction. The
+    suite encodes that contract:
+
+      * expect_table_row_count_to_equal(<source row count>) -- no source
+        transaction was dropped (or duplicated) by the downstream joins.
+      * expect_column_values_to_not_be_null(trans_id) -- every derived row still
+        carries its source transaction key (a failed join would surface as a null).
+
+    Attached to the feature group, the suite is stored as a data-quality contract
+    in Hopsworks and is runnable wherever Great Expectations is installed.
+    """
+    return ExpectationSuite(
+        expectation_suite_name="fraud_derived_features_completeness",
+        # ALWAYS = record the validation report but never reject ingestion on it;
+        # the hard guard in main() already aborts the run on a row-count mismatch.
+        validation_ingestion_policy="always",
+        meta={},
+        expectations=[
+            {
+                "expectation_type": "expect_table_row_count_to_equal",
+                "kwargs": {"value": int(expected_row_count)},
+                "meta": {
+                    "reason": "Every trans_crd_authrztn row must yield exactly one "
+                              "fraud_derived_features row (no rows dropped by joins).",
+                },
+            },
+            {
+                "expectation_type": "expect_column_values_to_not_be_null",
+                "kwargs": {"column": "trans_id"},
+                "meta": {
+                    "reason": "Every derived row must carry its source transaction key.",
+                },
+            },
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
 # Hopsworks insertion (with provenance via parents)
 # ---------------------------------------------------------------------------
 
@@ -141,8 +199,9 @@ BATCH_SIZE = 500_000
 
 
 def create_and_insert_fg(fs, name: str, df: pl.DataFrame, config: dict,
-                         parents: list = None):
-    """Create an online feature group (with parents for provenance) and insert data in batches."""
+                         parents: list = None, expectation_suite: ExpectationSuite = None):
+    """Create an online feature group (with parents for provenance + optional
+    expectation suite) and insert data in batches."""
     print(f"\n  Creating feature group '{name}'...")
 
     kwargs = dict(
@@ -156,6 +215,8 @@ def create_and_insert_fg(fs, name: str, df: pl.DataFrame, config: dict,
     )
     if parents:
         kwargs["parents"] = parents
+    if expectation_suite is not None:
+        kwargs["expectation_suite"] = expectation_suite
 
     fg = fs.get_or_create_feature_group(**kwargs)
 
@@ -178,7 +239,15 @@ def create_and_insert_fg(fs, name: str, df: pl.DataFrame, config: dict,
         batch_end = min(batch_start + BATCH_SIZE, total_rows)
         batch_df = df.slice(batch_start, batch_end - batch_start)
         print(f"    Batch {i + 1}/{num_batches}: inserting {len(batch_df):,} rows...")
-        fg.insert(batch_df, write_options={"wait_for_job": True})
+        # Skip per-batch GE validation: the row-count expectation is a whole-table
+        # contract that would (correctly) fail on each partial batch, and a missing
+        # Great Expectations install would otherwise raise on ingestion. The full
+        # suite is validated once, against the complete frame, after insertion.
+        fg.insert(
+            batch_df,
+            write_options={"wait_for_job": True},
+            validation_options={"run_validation": False},
+        )
         rows_inserted += len(batch_df)
         del batch_df
         gc.collect()
@@ -187,6 +256,39 @@ def create_and_insert_fg(fs, name: str, df: pl.DataFrame, config: dict,
     print(f"  Inserted {rows_inserted:,} rows in {elapsed:.1f}s ({rows_inserted / elapsed:.0f} rows/s)")
 
     return fg
+
+
+def validate_completeness(fg, df: pl.DataFrame, expected_row_count: int):
+    """Enforce 'no missing rows' two ways:
+
+      1. Deterministic guard (always runs, no GE dependency): the derived frame
+         must have exactly `expected_row_count` rows. Raises on mismatch.
+      2. Great Expectations report (best effort): when GE is installed, run the
+         attached suite against a slim trans_id-only frame and persist the report
+         to Hopsworks. Validating a single column keeps memory low on large runs.
+    """
+    actual = df.height
+    print(f"\n  Completeness check: {actual:,} derived rows vs "
+          f"{expected_row_count:,} trans_crd_authrztn source rows")
+    if actual != expected_row_count:
+        raise SystemExit(
+            f"ABORT: fraud_derived_features has {actual:,} rows but trans_crd_authrztn "
+            f"has {expected_row_count:,} — joins dropped or duplicated source rows."
+        )
+    print("  Row counts match — no missing rows from trans_crd_authrztn.")
+
+    if not HAS_GREAT_EXPECTATIONS:
+        print("  (Great Expectations not installed — skipping GE report; the "
+              "suite is still attached to the feature group as a data contract.)")
+        return
+    try:
+        slim = df.select("trans_id").to_pandas()
+        report = fg.validate(slim, save_report=True, ingestion_result="FG_DATA")
+        ok = getattr(report, "success", None)
+        print(f"  Great Expectations validation: {'PASSED' if ok else 'see report'} "
+              f"(saved to the feature group).")
+    except Exception as exc:  # never let reporting break a successful pipeline
+        print(f"  (Great Expectations report skipped: {exc})")
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +330,10 @@ def main():
         elapsed = time.time() - start
         print(f"    {name}: {dfs[name].shape} ({elapsed:.1f}s)")
 
+    # Source row count for the fraud_derived_features completeness contract:
+    # fraud_derived_features must produce exactly one row per source transaction.
+    source_trans_count = dfs["trans_crd_authrztn"].height
+
     # Compute derived features
     print("\nComputing derived features...")
 
@@ -247,6 +353,10 @@ def main():
 
     if args.dry_run:
         print("\n--dry-run: skipping Hopsworks insertion.")
+        actual = fraud_derived_df.height
+        status = "OK" if actual == source_trans_count else "MISMATCH"
+        print(f"\nCompleteness check [{status}]: {actual:,} derived rows vs "
+              f"{source_trans_count:,} trans_crd_authrztn source rows")
         print("\naccount_risk_profile sample (first 5 rows):")
         print(acct_risk_df.head(5))
         print(f"\nSchema: {acct_risk_df.schema}")
@@ -264,8 +374,10 @@ def main():
         parents=[source_fgs["debit"]],
     )
 
-    # fraud_derived_features derives from all 5 source FGs
-    create_and_insert_fg(
+    # fraud_derived_features derives from all 5 source FGs. Attach a Great
+    # Expectations suite asserting it has no missing rows vs trans_crd_authrztn.
+    completeness_suite = build_completeness_expectation_suite(source_trans_count)
+    fraud_fg = create_and_insert_fg(
         fs, "fraud_derived_features", fraud_derived_df, FRAUD_DERIVED_FEATURES_CONFIG,
         parents=[
             source_fgs["trans_crd_authrztn"],
@@ -274,7 +386,11 @@ def main():
             source_fgs["acct_ttl_tax_cert"],
             source_fgs["debit"],
         ],
+        expectation_suite=completeness_suite,
     )
+
+    # Enforce + report the completeness contract on the full derived frame.
+    validate_completeness(fraud_fg, fraud_derived_df, source_trans_count)
 
     print("\n" + "=" * 60)
     print("Done! Derived feature groups created and populated.")

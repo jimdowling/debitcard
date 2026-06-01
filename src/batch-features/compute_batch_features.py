@@ -28,6 +28,16 @@ Usage
     python3 compute_batch_features.py --dry-run  # compute + print samples, no writes
 """
 
+# --- make sibling src/ dirs importable. Works both locally (the src/ tree is
+#     present) and on Hopsworks, where jobs co-locate dependency files flat at
+#     runtime (the loop then finds nothing and is a harmless no-op). ---
+import os as _os, sys as _sys
+_SRC = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+for _d in ("utils", "batch-features", "streaming-features", "train", "inference"):
+    _p = _os.path.join(_SRC, _d)
+    if _os.path.isdir(_p) and _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import argparse
 import datetime
 import gc

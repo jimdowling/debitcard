@@ -1,1 +1,186 @@
-# debitcard
+# Debit Card Fraud Detection — FTI Pipelines on Hopsworks
+
+An end-to-end fraud-detection ML system on the Hopsworks Feature Store, organized
+around the **Feature / Training / Inference (FTI)** pattern. It generates
+synthetic debit-card authorizations with realistic injected fraud schemes,
+engineers features (batch + streaming), trains an Isolation Forest anomaly
+detector, and serves a scoring dashboard.
+
+## Repository layout
+
+```
+.
+├── src/
+│   ├── notebooks/            # Exploratory data analysis
+│   │   ├── eda.ipynb               # EDA notebook (source)
+│   │   └── eda_output.ipynb        # Executed output (papermill)
+│   ├── utils/                # Shared, importable library code
+│   │   └── synth_utils.py          # Entity pools, samplers, fraud overlays,
+│   │                               #   feature computations, batch scoring
+│   ├── batch-features/       # Batch feature pipelines
+│   │   ├── generate_synth_data.py  # Synthetic source data -> 5 source FGs
+│   │   ├── compute_derived_features.py  # Source FGs -> derived feature FGs (+ GE rule)
+│   │   └── compute_batch_features.py    # Slow-moving baselines for online lookup
+│   ├── streaming-features/   # Real-time feature pipelines + job deployment
+│   │   ├── stream_producer.py      # 24x7 producer -> trans_crd_authrztn_online
+│   │   ├── streaming_aggregations.py   # PySpark structured streaming aggregates
+│   │   └── deploy_jobs.py          # Create the 3 Hopsworks jobs
+│   ├── train/                # Training pipeline
+│   │   └── train.py                # Feature view, split, train IF, register model
+│   └── inference/            # Inference / serving
+│       ├── app.py                  # Streamlit scoring dashboard
+│       └── deploy_app.py           # Deploy app.py as a Hopsworks app
+├── tests/                    # Unit tests (pytest)
+├── data/                     # Synthetic source-data spec (CSV)
+├── conftest.py               # Puts src/ dirs on sys.path for pytest
+├── requirements.txt          # Data-generation / feature deps
+├── training-requirements.txt # Training + EDA deps
+├── app-requirements.txt      # Streamlit app deps
+└── test-requirements.txt     # Test deps
+```
+
+### A note on imports
+
+The pipeline modules import each other by **flat, top-level name**
+(`from synth_utils import ...`, `from generate_synth_data import ...`). This is
+deliberate: Hopsworks jobs co-locate their dependency files flat in the runtime
+working directory (via the job `files` field), so flat imports are what works at
+runtime. To make the same imports resolve when running locally from the
+reorganized `src/` tree, each entry-point script prepends its sibling `src/`
+directories to `sys.path` at startup, and `conftest.py` does the same for tests.
+You can also just set `PYTHONPATH` (see below).
+
+## Setup
+
+The Hopsworks Python environment lives at `/srv/hops/venv`. Install deps into it:
+
+```bash
+PY=/srv/hops/venv/bin/python3
+uv pip install --python $PY -r requirements.txt
+uv pip install --python $PY -r training-requirements.txt   # for EDA + training
+```
+
+When running scripts locally (outside a Hopsworks job), put the source dirs on the path:
+
+```bash
+export PYTHONPATH="src/utils:src/batch-features:src/streaming-features:src/train:src/inference"
+```
+
+(The scripts also self-bootstrap this, so plain `python3 src/.../script.py` works too.)
+
+## Running the pipelines
+
+All scripts authenticate with `hopsworks.login()` and assume they run inside the
+Hopsworks project (or with a configured API key).
+
+### 1. Feature pipeline — generate source data
+
+```bash
+python3 src/batch-features/generate_synth_data.py                 # 1M txns (default)
+python3 src/batch-features/generate_synth_data.py --rows 100000   # smaller run
+python3 src/batch-features/generate_synth_data.py --tables trans_crd_authrztn,debit
+```
+
+Writes 5 source feature groups: `trans_crd_authrztn`,
+`trans_card_authrzn_sig_tran_aggr`, `dbt_crd_trans_dly_aggr_crd`,
+`acct_ttl_tax_cert`, `debit`.
+
+### 2. Feature pipeline — compute derived features
+
+```bash
+python3 src/batch-features/compute_derived_features.py            # full run
+python3 src/batch-features/compute_derived_features.py --dry-run  # compute + print, no writes
+```
+
+Reads the 5 source FGs and writes `account_risk_profile` and
+`fraud_derived_features` (per-transaction, 43 engineered columns, label
+`final_fraud_flag`).
+
+**Data validation (Great Expectations).** `fraud_derived_features` is 1:1 with
+`trans_crd_authrztn` (shared key `trans_id`), so a correct run produces exactly
+one derived row per source transaction. The pipeline enforces this two ways:
+
+1. A **deterministic completeness guard** compares the derived row count against
+   the `trans_crd_authrztn` source count and **aborts the run** on any mismatch
+   (no Great Expectations install required).
+2. A **Great Expectations `ExpectationSuite`** is attached to the
+   `fraud_derived_features` feature group as a stored data-quality contract:
+   - `expect_table_row_count_to_equal(<source row count>)` — no source rows
+     dropped/duplicated by the joins;
+   - `expect_column_values_to_not_be_null("trans_id")` — every derived row keeps
+     its source key.
+   When Great Expectations is installed in the runtime, the suite is validated
+   against the full frame after insertion and the report is saved to Hopsworks.
+
+### 3. Batch baselines (for the real-time system)
+
+```bash
+python3 src/batch-features/compute_batch_features.py              # write online baseline FGs
+python3 src/batch-features/compute_batch_features.py --dry-run
+```
+
+### 4. Streaming features (deployed Hopsworks jobs)
+
+```bash
+python3 src/streaming-features/deploy_jobs.py     # create the 3 jobs (not started)
+```
+
+Creates `debitcard_stream_producer` (PYTHON, 24x7), `debitcard_streaming_aggr`
+(PYSPARK, 24x7), and `debitcard_batch_features` (PYTHON, scheduled). The producer
+and aggregator must run as deployed jobs (Kafka + Structured Streaming are not
+supported in the terminal Spark session). Start/schedule them from the Hopsworks
+Jobs UI.
+
+### 5. EDA
+
+```bash
+PY=/srv/hops/venv/bin/python3
+uv pip install --python $PY papermill ipykernel seaborn polars
+$PY -m ipykernel install --user --name python3
+cd src/notebooks
+$PY -m papermill eda.ipynb eda_output.ipynb --no-progress-bar
+```
+
+### 6. Training pipeline
+
+```bash
+python3 src/train/train.py
+```
+
+Builds the feature view, takes an 80/20 split, trains the Isolation Forest
+(+ HistGradientBoosting stacker), evaluates, saves plots, and registers the
+`fraud_isolation_forest` model in the Model Registry.
+
+### 7. Inference — scoring dashboard
+
+```bash
+python3 src/inference/deploy_app.py            # deploy + start the Streamlit app
+python3 src/inference/deploy_app.py --stop     # stop
+python3 src/inference/deploy_app.py --delete   # delete
+```
+
+## Running the tests
+
+```bash
+PY=/srv/hops/venv/bin/python3
+uv pip install --python $PY -r test-requirements.txt
+$PY -m pytest tests/ -v
+```
+
+`conftest.py` adds the `src/` program directories to `sys.path`, so no
+`PYTHONPATH` is needed for tests.
+
+The suite covers:
+- `tests/test_compute_derived_features.py` — the derived-feature computations
+  (account risk profile + per-transaction engineered features).
+- `tests/test_synth_utils.py` — the entity-pool/sampling helpers (shape, format,
+  value ranges, power-law skew, determinism under a fixed seed).
+- `tests/test_expectations.py` — the Great Expectations completeness contract for
+  `fraud_derived_features`.
+
+Run a single file or test:
+
+```bash
+$PY -m pytest tests/test_expectations.py -v
+$PY -m pytest tests/test_synth_utils.py::test_power_law_indices_in_range_and_skewed -v
+```

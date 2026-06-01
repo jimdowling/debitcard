@@ -15,6 +15,15 @@ Scoring is *version-robust*: the model input is reindexed to the model's own
 IF+HGBT baseline or a later variant (e.g. with missingness flags / no IF features).
 """
 
+# --- make sibling src/ dirs importable so `synth_utils` resolves whether the
+#     app runs from the repo locally or from its HopsFS directory when served. ---
+import os as _os, sys as _sys
+_SRC = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+for _d in ("utils", "batch-features", "streaming-features", "train", "inference"):
+    _p = _os.path.join(_SRC, _d)
+    if _os.path.isdir(_p) and _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
 import os
 import time
 

@@ -17,9 +17,17 @@ import hopsworks
 
 HDFS_DIR = "hdfs:///Projects/visa/Users/meb10000/debitcard"
 
+# Repo-relative locations of the program files after the src/ reorganization.
+# The job `files` mechanism co-locates these flat next to the appPath at runtime,
+# so the in-script imports (`from synth_utils import ...`) resolve regardless of
+# which src/ subdir each file lives in.
+STREAMING = "src/streaming-features"
+BATCH = "src/batch-features"
+UTILS = "src/utils"
 
-def p(fname):
-    return f"{HDFS_DIR}/{fname}"
+
+def p(relpath):
+    return f"{HDFS_DIR}/{relpath}"
 
 
 def main():
@@ -28,8 +36,8 @@ def main():
 
     # --- 1. Producer (PYTHON, 24x7) -------------------------------------------
     producer = ja.get_configuration("PYTHON")
-    producer["appPath"] = p("stream_producer.py")
-    producer["files"] = ",".join([p("synth_utils.py"), p("generate_synth_data.py")])
+    producer["appPath"] = p(f"{STREAMING}/stream_producer.py")
+    producer["files"] = ",".join([p(f"{UTILS}/synth_utils.py"), p(f"{BATCH}/generate_synth_data.py")])
     producer["defaultArgs"] = "--rate 10 --fraud-rate 0.02"
     producer["environmentName"] = "python-feature-pipeline"
     producer["resourceConfig"]["memory"] = 4096
@@ -37,7 +45,7 @@ def main():
 
     # --- 2. Streaming aggregations (PYSPARK, 24x7) ----------------------------
     streaming = ja.get_configuration("PYSPARK")
-    streaming["appPath"] = p("streaming_aggregations.py")
+    streaming["appPath"] = p(f"{STREAMING}/streaming_aggregations.py")
     streaming["defaultArgs"] = "--window-minutes 60 --watermark-minutes 15"
     streaming["environmentName"] = "spark-feature-pipeline"
     # Fixed allocation for a long-running streaming query (no dynamic scaling).
@@ -48,8 +56,8 @@ def main():
 
     # --- 3. Batch baseline features (PYTHON, scheduled) -----------------------
     batch = ja.get_configuration("PYTHON")
-    batch["appPath"] = p("compute_batch_features.py")
-    batch["files"] = ",".join([p("synth_utils.py"), p("compute_derived_features.py")])
+    batch["appPath"] = p(f"{BATCH}/compute_batch_features.py")
+    batch["files"] = ",".join([p(f"{UTILS}/synth_utils.py"), p(f"{BATCH}/compute_derived_features.py")])
     batch["environmentName"] = "python-feature-pipeline"
     batch["resourceConfig"]["memory"] = 8192  # reads ~5M rows of offline history
     ja.create_job("debitcard_batch_features", batch)
