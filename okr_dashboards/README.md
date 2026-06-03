@@ -10,6 +10,9 @@ executive **OKR dashboard** in Apache Superset, following the specification in
 | 2 | [`build_okr_meta_fgs.py`](./build_okr_meta_fgs.py) | Reads the Hopsworks metadata tables from MySQL and writes the `okr_*` meta **feature groups**. |
 | 3 | [`build_okr_dashboards.py`](./build_okr_dashboards.py) | Builds the Superset Trino datasets, the 10 OKR charts, and the tabbed dashboard on top of the `okr_*` feature groups. |
 
+[`create-okr-dashboards.sh`](./create-okr-dashboards.sh) runs all three steps in
+order (see [How to run](#how-to-run)).
+
 All three are **project-agnostic** — they discover the current project from
 `project.name` / `project.id` (via `hopsworks.login()`) and never hard-code a
 project, feature store, or feature-group name.
@@ -30,23 +33,41 @@ project, feature store, or feature-group name.
   groups); afterwards any project member can re-run it, because re-tagging needs
   no admin rights once the schemas exist. The program raises a clear error if you
   lack the role.
-* MySQL access to the Hopsworks metadata DB (for step 2). Credentials are set as
-  variables at the top of `build_okr_meta_fgs.py` (override via env vars if you
-  prefer):
+* MySQL access to the Hopsworks metadata DB (for step 2). Host/user/database
+  have sensible defaults at the top of `build_okr_meta_fgs.py`; the **password is
+  never hard-coded** — it must come from the environment:
 
-  ```python
-  MYSQL_HOST     = "mysql.service.consul"
-  MYSQL_USER     = "hopsworksroot"
-  MYSQL_PASSWORD = "********"          # default in-file; or export HOPSWORKS_MYSQL_PASSWORD
-  MYSQL_DATABASE = "hopsworks"
+  ```bash
+  export HOPSWORKS_MYSQL_PASSWORD=...        # required
+  # optional overrides:
+  export HOPSWORKS_MYSQL_HOST=mysql.service.consul
+  export HOPSWORKS_MYSQL_USER=hopsworksroot
+  export HOPSWORKS_MYSQL_DATABASE=hopsworks
   ```
 
 ---
 
 ## How to run
 
+The simplest way is the wrapper script, which runs all three steps in order and
+stops on the first error:
+
 ```bash
 cd okr_dashboards
+export HOPSWORKS_MYSQL_PASSWORD=...        # required (not stored in source)
+./create-okr-dashboards.sh
+```
+
+`create-okr-dashboards.sh` honours these optional env vars: `PYTHON` (interpreter,
+default `/srv/hops/venv/bin/python3`), `HOPSWORKS_MYSQL_HOST`,
+`HOPSWORKS_MYSQL_USER`, `HOPSWORKS_MYSQL_DATABASE`. It errors out early if
+`HOPSWORKS_MYSQL_PASSWORD` is unset.
+
+Or run the three programs by hand, in the same order:
+
+```bash
+cd okr_dashboards
+export HOPSWORKS_MYSQL_PASSWORD=...
 
 # 1. tag the feature groups (HOPS_ADMIN required to register the tag schemas)
 /srv/hops/venv/bin/python3 tag_feature_groups.py
@@ -68,10 +89,21 @@ key), datasets, charts and the dashboard can be re-run safely. Step 3 is also
 **ID-stable** — it *updates charts in place* rather than deleting and recreating
 them, so a dashboard already open in a browser does not break on re-run.
 
-> **If charts "spin" forever:** hard-refresh the browser (Ctrl/Cmd-Shift-R). This
-> usually means the open tab is holding stale (deleted) chart IDs from a previous
-> run; the ID-stable updates above prevent it going forward, and a refresh clears
-> any cached failed state.
+> **If charts "spin" forever:** the browser is requesting a stale (deleted) chart
+> ID, so Superset returns 400 and the chart never resolves. First hard-refresh
+> (Ctrl/Cmd-Shift-R). If it persists, the dashboard's slice links are polluted by
+> earlier chart churn — delete the dashboard and let step 3 recreate it fresh:
+>
+> ```python
+> import hopsworks
+> api = hopsworks.login().get_superset_api()
+> for d in api.list_dashboards()["result"]:
+>     if d["dashboard_title"].startswith("OKR"):
+>         api.delete_dashboard(d["id"])
+> # then re-run build_okr_dashboards.py  (new dashboard id, clean links)
+> ```
+>
+> The ID-stable chart updates in step 3 prevent this churn going forward.
 
 ---
 
