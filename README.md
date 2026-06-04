@@ -15,8 +15,9 @@ detector, and serves a scoring dashboard.
 │   │   ├── eda.ipynb               # EDA notebook (source)
 │   │   └── eda_output.ipynb        # Executed output (papermill)
 │   ├── utils/                # Shared, importable library code
-│   │   └── synth_utils.py          # Entity pools, samplers, fraud overlays,
-│   │                               #   feature computations, batch scoring
+│   │   ├── synth_utils.py          # Entity pools, samplers, fraud overlays,
+│   │   │                           #   feature computations, batch scoring
+│   │   └── superset_auth_dashboard.py  # Superset auth-FG dashboard builder
 │   ├── batch-features/       # Batch feature pipelines
 │   │   ├── generate_synth_data.py  # Synthetic source data -> 5 source FGs
 │   │   ├── compute_derived_features.py  # Source FGs -> derived feature FGs (+ GE rule)
@@ -30,6 +31,20 @@ detector, and serves a scoring dashboard.
 │   └── inference/            # Inference / serving
 │       ├── app.py                  # Streamlit scoring dashboard
 │       └── deploy_app.py           # Deploy app.py as a Hopsworks app
+├── cc_authrztn_dashboard/    # Standalone dashboards for trans_crd_authrztn
+│   ├── app.py                      # Streamlit exploratory dashboard
+│   ├── deploy.py                   # Deploy app.py as a Hopsworks app
+│   ├── build_meta_fgs.py           # Materialise feature-store metadata as FGs
+│   ├── superset_dashboard.py       # Superset dashboard (mirrors the Streamlit app)
+│   ├── superset_meta_dashboard.py  # Superset dashboard over the metadata FGs
+│   └── superset_meta_mysql.py      # Superset dashboard sourced from MySQL metadata
+├── okr_dashboards/           # Executive OKR dashboards from platform metadata
+│   ├── tag_feature_groups.py       # 1. Tag FGs (lifecycle_status, team_owner)
+│   ├── build_okr_meta_fgs.py       # 2. MySQL metadata -> okr_* meta FGs
+│   ├── build_okr_dashboards.py     # 3. Superset OKR charts + tabbed dashboard
+│   ├── create-okr-dashboards.sh    # Runs steps 1-3 in order
+│   ├── okrs.md                     # OKR specification
+│   └── README.md                   # OKR dashboards guide
 ├── tests/                    # Unit tests (pytest)
 ├── data/                     # Synthetic source-data spec (CSV)
 ├── conftest.py               # Puts src/ dirs on sys.path for pytest
@@ -158,6 +173,21 @@ python3 src/inference/deploy_app.py            # deploy + start the Streamlit ap
 python3 src/inference/deploy_app.py --stop     # stop
 python3 src/inference/deploy_app.py --delete   # delete
 ```
+
+## Dashboards
+
+Two self-contained dashboard suites live at the top level (independent of the FTI
+pipelines above):
+
+- **`cc_authrztn_dashboard/`** — Streamlit and Superset dashboards over the
+  `trans_crd_authrztn` feature group, plus helpers that materialise feature-store
+  metadata as small feature groups so Superset can chart it via Trino. Deploy the
+  Streamlit app with `python3 cc_authrztn_dashboard/deploy.py`.
+- **`okr_dashboards/`** — turns Hopsworks feature-store **metadata** into an
+  executive **OKR dashboard** in Superset. Run the three steps in order with
+  `okr_dashboards/create-okr-dashboards.sh` (tag feature groups → build `okr_*`
+  meta feature groups → build the Superset charts and tabbed dashboard). See
+  [`okr_dashboards/README.md`](./okr_dashboards/README.md) for details.
 
 ## Running the tests
 
