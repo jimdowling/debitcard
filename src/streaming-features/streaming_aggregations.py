@@ -128,7 +128,7 @@ def build_stream(spark, fs, args):
     # headers, keep only this source FG's records, then Avro-decode them with this
     # FG's schema -- otherwise we'd decode other FGs' rows (including our own output)
     # with the wrong schema.
-    kafka_cfg = kafka_engine.get_kafka_config(
+    kafka_cfg = kafka_engine._get_kafka_config(
         src_fg.feature_store_id, {"internal_kafka": True}, engine="spark"
     )
     raw = (

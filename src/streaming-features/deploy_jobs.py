@@ -13,6 +13,8 @@ via the job `files` field so the backend co-locates them with the app for import
 Run:  python3 deploy_jobs.py
 """
 
+import os
+
 import hopsworks
 
 # HDFS project directory holding this repo. Derived from the live project name at
@@ -35,7 +37,10 @@ def p(relpath):
 def main():
     global HDFS_DIR
     project = hopsworks.login()
-    HDFS_DIR = f"hdfs:///Projects/{project.name}/Users/meb10000/debitcard"
+    # Derive the per-user HopsFS dir from the runtime env rather than hardcoding.
+    # HOPSFS_USER_HOME_DIR is e.g. /hopsfs/Users/jim00000 -> user segment "jim00000".
+    user = os.path.basename(os.environ["HOPSFS_USER_HOME_DIR"].rstrip("/"))
+    HDFS_DIR = f"hdfs:///Projects/{project.name}/Users/{user}/debitcard"
     print(f"Project: {project.name}  HDFS dir: {HDFS_DIR}")
     ja = project.get_job_api()
 
