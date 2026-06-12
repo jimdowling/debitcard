@@ -63,13 +63,21 @@ def main():
             ENV_NAME,
             description="Cloned from python-app-pipeline for fraud scoring dashboard",
             base_environment_name=BASE_ENV_NAME,
+            await_creation=True,
         )
         print(f"  Environment '{ENV_NAME}' created.")
-        print("Installing requirements (this takes a couple of minutes)...")
-        env.install_requirements(REQUIREMENTS_PATH, await_installation=True)
-        print("  Requirements installed.")
     else:
-        print(f"Environment '{ENV_NAME}' already exists, skipping requirements install.")
+        print(f"Environment '{ENV_NAME}' already exists.")
+
+    # Always (re)install requirements so the environment stays in sync with
+    # app-requirements.txt. Installs are idempotent — pip skips already-satisfied
+    # packages — so this is cheap on a warm env, but it repairs an env that is
+    # missing a dependency (e.g. joblib) that was added later or failed to
+    # install on a prior deploy. Skipping this when the env exists silently
+    # ships a broken app.
+    print("Installing requirements (this can take a couple of minutes)...")
+    env.install_requirements(REQUIREMENTS_PATH, await_installation=True)
+    print("  Requirements installed.")
 
     # Create and run app — reference app.py in its current location
     print(f"Creating app '{APP_NAME}'...")
