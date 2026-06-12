@@ -1402,7 +1402,11 @@ def compute_fraud_derived_features(
         pl.max_horizontal("apprd_frd_ind", "dcln_frd_ind").alias("final_fraud_flag"),
     )
     result = result.with_columns(
-        pl.col("sec_mstr_frd_rprt_dt").str.to_date("%Y%m%d", strict=False)
+        # Cast to String first: when a small/low-fraud batch produces no report
+        # dates at all, the column is all-null and Polars infers a Null dtype,
+        # on which `.str.to_date` raises a SchemaError. Casting makes it a
+        # String column of nulls so parsing yields null dates as intended.
+        pl.col("sec_mstr_frd_rprt_dt").cast(pl.String).str.to_date("%Y%m%d", strict=False)
         .alias("report_date_parsed"),
     )
     result = result.with_columns(
