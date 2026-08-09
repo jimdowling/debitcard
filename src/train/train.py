@@ -535,7 +535,7 @@ def save_and_register_model(model, mr, fv, metrics, X_train):
 
     feature_list_path = os.path.join(model_dir, "feature_list.json")
     with open(feature_list_path, "w") as f:
-        json.dump({"features": DERIVED_FEATURES + TRANS_FEATURES}, f, indent=2)
+        json.dump({"features": X_train.columns.tolist()}, f, indent=2)
     print(f"  Feature list saved to {feature_list_path}")
 
     print("  Registering model in Hopsworks Model Registry...")
@@ -544,7 +544,7 @@ def save_and_register_model(model, mr, fv, metrics, X_train):
         metrics=metrics,
         description=(
             f"IF+HGBT hybrid for debit card fraud. "
-            f"{len(DERIVED_FEATURES)+len(TRANS_FEATURES)} features, "
+            f"{len(X_train.columns)} features, "
             f"IF: n_estimators={N_ESTIMATORS}, contamination={CONTAMINATION}, "
             f"max_samples={MAX_SAMPLES}. EDA: 0.82% fraud rate."
         ),

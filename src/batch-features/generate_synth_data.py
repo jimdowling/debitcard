@@ -2,7 +2,7 @@
 Generate synthetic debit card fraud data and insert into Hopsworks feature groups.
 
 Usage:
-    python3 generate_feature_data.py                    # 1M transactions (default)
+    python3 generate_feature_data.py                    # 5M transactions (default)
     python3 generate_feature_data.py --rows 1000        # small test
     python3 generate_feature_data.py --tables trans_crd_authrztn,debit
     python3 generate_feature_data.py --batch-size 50000
@@ -200,6 +200,7 @@ def create_and_insert(
         #partitioned_by=config.get("partitioned_by"),
         features=config["features"],
         online_enabled=False,
+        statistics_config=False,
     )
 
     num_batches = (total_rows + batch_size - 1) // batch_size
@@ -222,6 +223,7 @@ def create_and_insert(
                 #partitioned_by=config.get("partitioned_by"),
                 features=config["features"],
                 online_enabled=False,
+                statistics_config=False,
             )
 
         batch_rows = min(batch_size, total_rows - i * batch_size)

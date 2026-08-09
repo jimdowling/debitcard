@@ -212,6 +212,7 @@ def create_and_insert_fg(fs, name: str, df: pl.DataFrame, config: dict,
         event_time=config["event_time"],
         features=config["features"],
         online_enabled=False,
+        statistics_config=False,
     )
     if parents:
         kwargs["parents"] = parents

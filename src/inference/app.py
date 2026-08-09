@@ -47,13 +47,10 @@ from sklearn.metrics import (
 )
 
 from synth_utils import (
-    DERIVED_FEATURES,
-    IMPUTE_FEATURES,
-    TIME_CAP,
-    TRANS_FEATURES,
     FraudScheme,
     generate_batch,
 )
+from scoring import best_f1_threshold, build_features, score
 
 MODEL_NAME = "fraud_isolation_forest"
 
@@ -82,91 +79,6 @@ def load_model():
 
 
 # ---------------------------------------------------------------------------
-# Feature building + scoring (self-contained, matches train.py exactly)
-# ---------------------------------------------------------------------------
-
-def build_features(derived_df, trans_df):
-    """Reconstruct the model's training-time features from a generated batch.
-
-    Mirrors train.py's get_train_test_data: select FV features, join the raw
-    risk scores, cap the time sentinel, add missingness flags BEFORE imputing,
-    then median-impute. Returns (X_pd, y_true).
-    """
-    feature_cols = [c for c in DERIVED_FEATURES if c in derived_df.columns]
-    X = derived_df.select(["trans_id"] + feature_cols)
-
-    raw_cols = ["trans_id"] + [c for c in TRANS_FEATURES if c in trans_df.columns]
-    X = X.join(trans_df.select(raw_cols), on="trans_id", how="left")
-
-    y_true = (
-        derived_df.select("final_fraud_flag")
-        .get_column("final_fraud_flag")
-        .to_pandas()
-        .astype(int)
-    )
-
-    X_pd = X.drop("trans_id").to_pandas()
-
-    # EDA: cap the 99999 "first transaction" sentinel.
-    if "time_since_last_txn_minutes" in X_pd.columns:
-        X_pd["time_since_last_txn_minutes"] = X_pd["time_since_last_txn_minutes"].clip(upper=TIME_CAP)
-
-    # Missingness flags must be computed BEFORE imputation (model feature).
-    for col in IMPUTE_FEATURES:
-        if col in X_pd.columns:
-            X_pd[f"{col}_isnull"] = X_pd[col].isnull().astype(int)
-
-    # Median imputation for the 3 nullable columns.
-    for col in IMPUTE_FEATURES:
-        if col in X_pd.columns:
-            X_pd[col] = X_pd[col].fillna(X_pd[col].median())
-
-    X_pd = X_pd.replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    return X_pd, y_true
-
-
-def score(model_dict, X_pd):
-    """Score with the IF+HGBT model, robust to which features the model expects.
-
-    Returns (fraud_proba, anomaly_scores). `anomaly_scores` is the IF decision
-    function (higher = more normal) when an IF is present, else None.
-    """
-    if_model = model_dict.get("if_model")
-    hgbt = model_dict.get("hgbt_model")
-
-    anomaly_scores = None
-    X_aug = X_pd.copy()
-    if if_model is not None:
-        if_cols = list(getattr(if_model, "feature_names_in_", X_pd.columns))
-        X_if = X_pd.reindex(columns=if_cols, fill_value=0.0)
-        anomaly_scores = if_model.decision_function(X_if)
-        X_aug["if_anomaly_score"] = anomaly_scores
-        X_aug["if_is_anomaly"] = (if_model.predict(X_if) == -1).astype(int)
-
-    if hgbt is not None:
-        hgbt_cols = list(hgbt.feature_names_in_)
-        # Reindex to EXACTLY the columns the HGBT was trained on (drops extras,
-        # fills any the model wants but the batch lacks). This is what makes the
-        # app robust across model versions.
-        X_h = X_aug.reindex(columns=hgbt_cols, fill_value=0.0).replace([np.inf, -np.inf], 0.0)
-        fraud_proba = hgbt.predict_proba(X_h)[:, 1]
-    else:
-        # Fallback: pure isolation forest, higher = more anomalous.
-        fraud_proba = -anomaly_scores
-
-    return fraud_proba, anomaly_scores
-
-
-def best_f1_threshold(y_true, fraud_proba):
-    """Threshold on the PR curve that maximizes F1 (matches train.py eval)."""
-    if y_true.sum() == 0:
-        return 0.5
-    prec, rec, thr = precision_recall_curve(y_true, fraud_proba)
-    f1 = 2 * prec[:-1] * rec[:-1] / (prec[:-1] + rec[:-1] + 1e-10)
-    return float(thr[int(np.argmax(f1))])
-
-
-# ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 
@@ -183,7 +95,7 @@ fraud_pct = st.sidebar.slider(
     help="Share of unique cards that get a fraud scheme injected.",
 )
 seed = st.sidebar.number_input("Random seed", 0, 999_999, 42)
-generate_btn = st.sidebar.button("Generate & Score", type="primary", use_container_width=True)
+generate_btn = st.sidebar.button("Generate & Score", type="primary", width="stretch")
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("Registered model")
@@ -360,14 +272,14 @@ if generate_btn:
             })
         if rows:
             sdf = pd.DataFrame(rows).sort_values("Detection rate", ascending=False)
-            st.dataframe(
-                sdf, use_container_width=True, hide_index=True,
-                column_config={
-                    "Detection rate": st.column_config.ProgressColumn(
-                        "Detection rate", format="%.0f%%", min_value=0, max_value=1,
-                    ),
-                },
-            )
+            for row in sdf.to_dict(orient="records"):
+                name_col, count_col, rate_col = st.columns([2, 1, 3])
+                name_col.write(row["Fraud scheme"])
+                count_col.write(f'{row["Detected"]}/{row["Fraud txns"]}')
+                rate_col.progress(
+                    row["Detection rate"],
+                    text=f'{row["Detection rate"]:.0%} detected',
+                )
 
     # --- Riskiest transactions ---
     st.subheader("Transaction-level scores")
@@ -400,14 +312,12 @@ if generate_btn:
         filtered = table[table.predicted != table.actual]
 
     filtered = filtered.sort_values("fraud_probability", ascending=False).head(n_show)
-    st.dataframe(
-        filtered, use_container_width=True, hide_index=True,
-        column_config={
-            "fraud_probability": st.column_config.ProgressColumn(
-                "Fraud prob", format="%.3f", min_value=0, max_value=1),
-            "amount": st.column_config.NumberColumn("Amount", format="$%.2f"),
-        },
+    display_table = filtered.copy()
+    display_table["amount"] = display_table["amount"].map(lambda value: f"${value:,.2f}")
+    display_table["fraud_probability"] = display_table["fraud_probability"].map(
+        lambda value: f"{value:.3f}"
     )
+    st.html(display_table.to_html(index=False, escape=True))
 
 else:
     st.info("Set the batch parameters in the sidebar, then click **Generate & Score**.")

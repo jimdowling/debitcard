@@ -13,6 +13,9 @@ via the job `files` field so the backend co-locates them with the app for import
 Run:  python3 deploy_jobs.py
 """
 
+import argparse
+from pathlib import Path
+
 import hopsworks
 
 # HDFS project directory holding this repo. Derived from the live project name at
@@ -32,10 +35,32 @@ def p(relpath):
     return f"{HDFS_DIR}/{relpath}"
 
 
+def repo_hdfs_dir(project_name, override=None):
+    if override:
+        return override.rstrip("/")
+
+    repo_dir = Path(__file__).resolve().parents[2]
+    try:
+        project_relative = repo_dir.relative_to("/hopsfs")
+    except ValueError as error:
+        raise RuntimeError(
+            "Cannot infer the HopsFS repository path outside a Hopsworks mount. "
+            "Pass --repo-dir hdfs:///Projects/<project>/Users/<user>/debitcard."
+        ) from error
+    return f"hdfs:///Projects/{project_name}/{project_relative.as_posix()}"
+
+
 def main():
     global HDFS_DIR
+    parser = argparse.ArgumentParser(description="Create the debit card streaming jobs")
+    parser.add_argument(
+        "--repo-dir",
+        help="HDFS URI of the repository. Inferred from /hopsfs when omitted.",
+    )
+    args = parser.parse_args()
+
     project = hopsworks.login()
-    HDFS_DIR = f"hdfs:///Projects/{project.name}/Users/meb10000/debitcard"
+    HDFS_DIR = repo_hdfs_dir(project.name, args.repo_dir)
     print(f"Project: {project.name}  HDFS dir: {HDFS_DIR}")
     ja = project.get_job_api()
 
