@@ -97,7 +97,7 @@ def main():
     training = ja.get_configuration("PYTHON")
     training["appPath"] = p(f"{STREAMING}/train_streaming_model.py")
     training["files"] = p(f"{STREAMING}/streaming_model.py")
-    training["environmentName"] = "debit-streaming"
+    training["environmentName"] = "debit-streaming-train"
     training["resourceConfig"]["memory"] = 4096
     ja.create_job("debitcard_streaming_model_train", training)
 

@@ -7,8 +7,10 @@ import hopsworks
 
 
 APP_NAME = "fraud_streaming_dashboard"
-ENV_NAME = "debit-streaming"
-BASE_ENV_NAME = "python-app-pipeline"
+APP_ENV_NAME = "debit-streaming"
+APP_BASE_ENV_NAME = "python-app-pipeline"
+TRAIN_ENV_NAME = "debit-streaming-train"
+TRAIN_BASE_ENV_NAME = "python-feature-pipeline"
 
 
 def repo_dataset_path(override=None):
@@ -23,6 +25,20 @@ def repo_dataset_path(override=None):
             "Cannot infer the HopsFS repository path outside a Hopsworks mount. "
             "Pass --repo-dir Users/<user>/debitcard."
         ) from error
+
+
+def prepare_environment(environment_api, name, base_name, description, requirements):
+    environment = environment_api.get_environment(name)
+    if environment is None:
+        environment = environment_api.create_environment(
+            name,
+            description=description,
+            base_environment_name=base_name,
+        )
+        print(f"Created environment '{name}'.")
+    environment.install_requirements(requirements, await_installation=True)
+    print(f"Applied requirements to '{name}'.")
+    return environment
 
 
 def main():
@@ -62,17 +78,20 @@ def main():
     requirements_path = f"{repository}/streaming-app-requirements.txt"
 
     environment_api = project.get_environment_api()
-    environment = environment_api.get_environment(ENV_NAME)
-    if environment is None:
-        environment = environment_api.create_environment(
-            ENV_NAME,
-            description="Runtime for the debit-card streaming fraud dashboard",
-            base_environment_name=BASE_ENV_NAME,
-        )
-        print(f"Created environment '{ENV_NAME}'.")
-
-    environment.install_requirements(requirements_path, await_installation=True)
-    print(f"Applied requirements to '{ENV_NAME}'.")
+    prepare_environment(
+        environment_api,
+        TRAIN_ENV_NAME,
+        TRAIN_BASE_ENV_NAME,
+        "Training runtime for the debit-card streaming fraud model",
+        requirements_path,
+    )
+    prepare_environment(
+        environment_api,
+        APP_ENV_NAME,
+        APP_BASE_ENV_NAME,
+        "Runtime for the debit-card streaming fraud dashboard",
+        requirements_path,
+    )
     if args.prepare_only:
         return
 
@@ -87,7 +106,7 @@ def main():
     app = apps.create_app(
         name=APP_NAME,
         app_path=app_path,
-        environment=ENV_NAME,
+        environment=APP_ENV_NAME,
         memory=2048,
         cores=1.0,
     )

@@ -162,8 +162,8 @@ python3 src/inference/deploy_streaming_app.py --prepare-only
 Then run `debitcard_streaming_model_train` from the Hopsworks Jobs UI. This
 registers `debitcard_streaming_isolation_forest`. It does not modify or use the
 batch feature view or the `fraud_isolation_forest` model. The preparation step
-creates the separate `debit-streaming` environment used by both the training job
-and streaming app.
+creates `debit-streaming-train` from the feature-pipeline image for the training
+job and `debit-streaming` from the app-pipeline image for Streamlit.
 
 ### 5. EDA
 
