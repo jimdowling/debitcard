@@ -1,0 +1,11 @@
+version: 2
+
+sources:
+  - name: debitcard
+    database: delta
+    schema: "{{ env_var('DBT_TRINO_SCHEMA') }}"
+    tables:
+      - name: transactions
+        identifier: trans_crd_authrztn_1
+      - name: transaction_labels
+        identifier: trans_card_authrzn_sig_tran_aggr_1

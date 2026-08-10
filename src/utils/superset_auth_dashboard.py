@@ -6,7 +6,6 @@ and a VAA risk-score histogram. Idempotent — safe to re-run.
 import json
 import hopsworks
 
-PROJECT_NAME = "visa"
 FG_NAME, FG_VERSION = "trans_crd_authrztn", 1
 DASHBOARD_TITLE = "Card Authorization & Fraud Overview"
 
@@ -126,7 +125,7 @@ def main():
     api = project.get_superset_api()
 
     trino_db_id = find_trino_db_id(api)
-    schema = f"{PROJECT_NAME}_featurestore"
+    schema = f"{project.name}_featurestore"
     sql = f"SELECT * FROM delta.{schema}.{FG_NAME}_{FG_VERSION}"
     dataset_id = ensure_dataset(api, trino_db_id, schema, FG_NAME, sql)
     print(f"dataset_id={dataset_id}")

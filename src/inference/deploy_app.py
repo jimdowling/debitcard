@@ -15,13 +15,12 @@ import hopsworks
 
 
 APP_NAME = "fraud_scoring_dashboard"
-# Paths within HopsFS — the project directory where the files already live.
-# app.py adds ../utils to sys.path at startup so it can import synth_utils from
-# its sibling src/utils directory (the full src/ tree is present on HopsFS).
-APP_PATH = "Users/meb10000/debitcard/src/inference/app.py"
-REQUIREMENTS_PATH = "Users/meb10000/debitcard/app-requirements.txt"
 ENV_NAME = "debit"
 BASE_ENV_NAME = "python-app-pipeline"
+
+
+def project_relative_home(project):
+    return project.home_path.split(f"/Projects/{project.name}/", 1)[1]
 
 
 def main():
@@ -33,6 +32,9 @@ def main():
     print("Connecting to Hopsworks...")
     project = hopsworks.login()
     apps = project.get_app_api()
+    home = project_relative_home(project)
+    app_path = f"{home}/debitcard/src/inference/app.py"
+    requirements_path = f"{home}/debitcard/app-requirements.txt"
 
     if args.stop:
         app = apps.get_app(APP_NAME)
@@ -66,7 +68,7 @@ def main():
         )
         print(f"  Environment '{ENV_NAME}' created.")
         print("Installing requirements (this takes a couple of minutes)...")
-        env.install_requirements(REQUIREMENTS_PATH, await_installation=True)
+        env.install_requirements(requirements_path, await_installation=True)
         print("  Requirements installed.")
     else:
         print(f"Environment '{ENV_NAME}' already exists, skipping requirements install.")
@@ -75,7 +77,7 @@ def main():
     print(f"Creating app '{APP_NAME}'...")
     app = apps.create_app(
         name=APP_NAME,
-        app_path=APP_PATH,
+        app_path=app_path,
         environment=ENV_NAME,
         memory=2048,
         cores=1.0,
@@ -85,7 +87,7 @@ def main():
     app.run(await_serving=True)
 
     if app.serving:
-        print(f"\nApp is live!")
+        print("\nApp is live!")
         print(f"  URL: {app.app_url}")
         print(f"  Hopsworks UI: {app.get_url()}")
     else:

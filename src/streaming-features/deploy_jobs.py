@@ -1,9 +1,10 @@
 """
-Create (but do not run) the three Hopsworks jobs for the real-time fraud system.
+Create (but do not run) the Hopsworks jobs for the fraud system.
 
   * debitcard_stream_producer   (PYTHON)  -- 24x7 producer, ~10 tx/s -> trans_crd_authrztn_online
   * debitcard_streaming_aggr    (PYSPARK) -- 24x7 Structured Streaming windowed aggregations
   * debitcard_batch_features    (PYTHON)  -- scheduled baseline/reference features
+  * debitcard_dbt_batch_fraud   (PYTHON)  -- dbt/Trino daily fraud features
 
 The script files already live on HopsFS at the FUSE-mounted working directory, so
 no upload is needed -- we just reference their hdfs:/// paths. Local-module
@@ -26,6 +27,7 @@ HDFS_DIR = None
 STREAMING = "src/streaming-features"
 BATCH = "src/batch-features"
 UTILS = "src/utils"
+DBT = "src/dbt-fraud"
 
 
 def p(relpath):
@@ -35,7 +37,7 @@ def p(relpath):
 def main():
     global HDFS_DIR
     project = hopsworks.login()
-    HDFS_DIR = f"hdfs:///Projects/{project.name}/Users/meb10000/debitcard"
+    HDFS_DIR = f"hdfs://{project.home_path}/debitcard"
     print(f"Project: {project.name}  HDFS dir: {HDFS_DIR}")
     ja = project.get_job_api()
 
@@ -67,10 +69,19 @@ def main():
     batch["resourceConfig"]["memory"] = 8192  # reads ~5M rows of offline history
     ja.create_job("debitcard_batch_features", batch)
 
-    print("\nCreated 3 jobs (not started):")
+    dbt = ja.get_configuration("PYTHON")
+    dbt["appPath"] = p(f"{DBT}/run_dbt_batch_features.py")
+    dbt_project_dir = f"{project.home_path}/debitcard/{DBT}/fraud_batch_dbt"
+    dbt["defaultArgs"] = f"--dbt-project-dir {dbt_project_dir}"
+    dbt["environmentName"] = "debitcard-dbt"
+    dbt["resourceConfig"]["memory"] = 4096
+    ja.create_job("debitcard_dbt_batch_fraud", dbt)
+
+    print("\nCreated 4 jobs (not started):")
     print("  - debitcard_stream_producer (PYTHON, 24x7)")
     print("  - debitcard_streaming_aggr  (PYSPARK, 24x7)")
     print("  - debitcard_batch_features  (PYTHON, schedule nightly)")
+    print("  - debitcard_dbt_batch_fraud (PYTHON, schedule after source ingestion)")
 
 
 if __name__ == "__main__":

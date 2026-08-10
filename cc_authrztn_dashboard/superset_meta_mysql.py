@@ -213,7 +213,7 @@ def ensure_dashboard(api, title, ids, slices):
 def cleanup_trino_artifacts(api, project):
     # delete old Trino virtual datasets backing the previous version
     for ds in list_all(api, "dataset"):
-        if ds.get("schema") == "pnc_featurestore" and \
+        if ds.get("schema") == f"{project.name}_featurestore" and \
            ds.get("table_name", "").startswith("fs_meta_"):
             try:
                 api.delete_dataset(ds["id"])

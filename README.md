@@ -22,6 +22,11 @@ detector, and serves a scoring dashboard.
 │   │   ├── generate_synth_data.py  # Synthetic source data -> 5 source FGs
 │   │   ├── compute_derived_features.py  # Source FGs -> derived feature FGs (+ GE rule)
 │   │   └── compute_batch_features.py    # Slow-moving baselines for online lookup
+│   ├── dbt-fraud/            # dbt/Trino batch fraud pipeline + dashboard
+│   │   ├── fraud_batch_dbt/         # dbt project, SQL model, and tests
+│   │   ├── setup_environment.py     # Clone training env + install dbt
+│   │   ├── run_dbt_batch_features.py # SQL model -> Hopsworks feature group
+│   │   └── build_superset_dashboard.py # Superset fraud analytics
 │   ├── streaming-features/   # Real-time feature pipelines + job deployment
 │   │   ├── stream_producer.py      # 24x7 producer -> trans_crd_authrztn_online
 │   │   ├── streaming_aggregations.py   # PySpark structured streaming aggregates
@@ -51,6 +56,7 @@ detector, and serves a scoring dashboard.
 ├── requirements.txt          # Data-generation / feature deps
 ├── training-requirements.txt # Training + EDA deps
 ├── app-requirements.txt      # Streamlit app deps
+├── dbt-requirements.txt      # dbt-core and dbt-trino deps
 └── test-requirements.txt     # Test deps
 ```
 
@@ -134,19 +140,49 @@ python3 src/batch-features/compute_batch_features.py              # write online
 python3 src/batch-features/compute_batch_features.py --dry-run
 ```
 
-### 4. Streaming features (deployed Hopsworks jobs)
+### 4. dbt/Trino batch fraud features
+
+Clone `pandas-training-pipeline` and install dbt into the project-specific
+`debitcard-dbt` environment:
 
 ```bash
-python3 src/streaming-features/deploy_jobs.py     # create the 3 jobs (not started)
+python3 src/dbt-fraud/setup_environment.py
+```
+
+The setup expects this repository at `<project home>/debitcard`. Build and test
+the SQL model in Trino, then ingest its output as the offline
+`dbt_batch_fraud_features` feature group:
+
+```bash
+python3 src/dbt-fraud/run_dbt_batch_features.py
+```
+
+The model produces one row per card and active day. It includes daily risk,
+velocity, amount, decline and diversity features, trailing 7/30-active-day
+features, and a nullable next-active-day fraud label. Trino credentials and the
+cluster CA are obtained from the logged-in Hopsworks project at runtime and are
+not stored in the repository.
+
+Create or refresh the Superset dashboard after the feature group is materialized:
+
+```bash
+python3 src/dbt-fraud/build_superset_dashboard.py
+```
+
+### 5. Streaming features (deployed Hopsworks jobs)
+
+```bash
+python3 src/streaming-features/deploy_jobs.py     # create the 4 jobs (not started)
 ```
 
 Creates `debitcard_stream_producer` (PYTHON, 24x7), `debitcard_streaming_aggr`
-(PYSPARK, 24x7), and `debitcard_batch_features` (PYTHON, scheduled). The producer
-and aggregator must run as deployed jobs (Kafka + Structured Streaming are not
-supported in the terminal Spark session). Start/schedule them from the Hopsworks
-Jobs UI.
+(PYSPARK, 24x7), `debitcard_batch_features` (PYTHON, scheduled), and
+`debitcard_dbt_batch_fraud` (PYTHON, scheduled). The producer and aggregator must
+run as deployed jobs because Kafka and Structured Streaming are not supported in
+the terminal Spark session. Start the producer before the aggregator. Schedule
+the dbt job after source feature ingestion.
 
-### 5. EDA
+### 6. EDA
 
 ```bash
 PY=/srv/hops/venv/bin/python3
@@ -156,7 +192,7 @@ cd src/notebooks
 $PY -m papermill eda.ipynb eda_output.ipynb --no-progress-bar
 ```
 
-### 6. Training pipeline
+### 7. Training pipeline
 
 ```bash
 python3 src/train/train.py
@@ -166,7 +202,7 @@ Builds the feature view, takes an 80/20 split, trains the Isolation Forest
 (+ HistGradientBoosting stacker), evaluates, saves plots, and registers the
 `fraud_isolation_forest` model in the Model Registry.
 
-### 7. Inference — scoring dashboard
+### 8. Inference — scoring dashboard
 
 ```bash
 python3 src/inference/deploy_app.py            # deploy + start the Streamlit app

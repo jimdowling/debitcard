@@ -1,0 +1,12 @@
+name: debitcard_fraud
+version: 1.0.0
+config-version: 2
+
+profile: debitcard_fraud
+model-paths: ["models"]
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  debitcard_fraud:
+    +materialized: view
+    +on_schema_change: fail

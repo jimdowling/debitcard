@@ -14,10 +14,7 @@ Idempotent — safe to re-run.
 import json
 import hopsworks
 
-PROJECT_NAME = "pnc"
 DASH_TITLE = "Feature Store Metadata Overview"
-TRINO_DB_ID = 2
-SCHEMA = f"{PROJECT_NAME}_featurestore"
 
 # --------------------------------------------------------------------------- #
 # Metrics
@@ -56,12 +53,19 @@ def list_all(api, resource):
     return items
 
 
-def ensure_dataset(api, name, sql):
+def ensure_dataset(api, database_id, schema, name, sql):
     for ds in list_all(api, "dataset"):
-        if ds.get("table_name") == name and ds.get("schema") == SCHEMA:
+        if ds.get("table_name") == name and ds.get("schema") == schema:
             return ds["id"]
-    return api.create_dataset(database_id=TRINO_DB_ID, table_name=name,
-                              schema=SCHEMA, sql=sql)["id"]
+    return api.create_dataset(database_id=database_id, table_name=name,
+                              schema=schema, sql=sql)["id"]
+
+
+def find_trino_database(api):
+    for database in api.list_databases()["result"]:
+        if "trino" in database.get("database_name", "").lower():
+            return database["id"]
+    raise RuntimeError("No Trino database connection found in Superset")
 
 
 def replace_chart(api, slice_name, **kwargs):
@@ -179,13 +183,15 @@ def ensure_dashboard(api, title, ids, slices):
 def main():
     project = hopsworks.login()
     api = project.get_superset_api()
+    schema = f"{project.name}_featurestore"
+    database_id = find_trino_database(api)
 
-    ds_fg = ensure_dataset(api, "fs_meta_fg_created",
-                           f"SELECT * FROM delta.{SCHEMA}.fs_meta_fg_created_1")
-    ds_td = ensure_dataset(api, "fs_meta_td_created",
-                           f"SELECT * FROM delta.{SCHEMA}.fs_meta_td_created_1")
-    ds_use = ensure_dataset(api, "fs_meta_feature_usage",
-                            f"SELECT * FROM delta.{SCHEMA}.fs_meta_feature_usage_1")
+    ds_fg = ensure_dataset(api, database_id, schema, "fs_meta_fg_created",
+                           f"SELECT * FROM delta.{schema}.fs_meta_fg_created_1")
+    ds_td = ensure_dataset(api, database_id, schema, "fs_meta_td_created",
+                           f"SELECT * FROM delta.{schema}.fs_meta_td_created_1")
+    ds_use = ensure_dataset(api, database_id, schema, "fs_meta_feature_usage",
+                            f"SELECT * FROM delta.{schema}.fs_meta_feature_usage_1")
     print("datasets:", ds_fg, ds_td, ds_use)
 
     def C(name, viz, ds, params):
