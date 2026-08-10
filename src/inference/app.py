@@ -135,27 +135,30 @@ if model_dict is None:
 
 if generate_btn:
     with st.spinner(f"Generating {n_transactions:,} transactions ({fraud_pct}% fraud cards)..."):
-        t0 = time.time()
+        t0 = time.perf_counter()
         batch = generate_batch(n_transactions, fraud_pct, seed=int(seed))
-        gen_time = time.time() - t0
+        gen_time = time.perf_counter() - t0
 
     derived_df = batch["derived_df"]
     trans_df = batch["trans_df"]
     fraud_overlay = batch["fraud_overlay"]
 
     with st.spinner("Scoring with the IF + HGBT model..."):
-        t0 = time.time()
+        t0 = time.perf_counter()
         X_pd, y_true = build_features(derived_df, trans_df)
+        feature_time = time.perf_counter() - t0
+        t0 = time.perf_counter()
         fraud_proba, anomaly_scores = score(model_dict, X_pd)
-        score_time = time.time() - t0
+        prediction_time = time.perf_counter() - t0
 
     y_true = y_true.values if hasattr(y_true, "values") else np.asarray(y_true)
     n_total = len(fraud_proba)
     n_actual_fraud = int(y_true.sum())
 
     st.caption(
-        f"Generated {n_total:,} txns in {gen_time:.1f}s · scored in {score_time:.2f}s "
-        f"({n_total / max(score_time, 1e-6):,.0f} txns/s)"
+        f"Generated {n_total:,} txns in {gen_time:.1f}s · prepared features in "
+        f"{feature_time:.2f}s · predicted in {prediction_time * 1_000:.1f}ms "
+        f"({n_total / max(prediction_time, 1e-9):,.0f} txns/s)"
     )
 
     # --- Threshold control ---
@@ -171,7 +174,7 @@ if generate_btn:
 
     # --- Headline metrics ---
     st.subheader("Performance at the selected threshold")
-    k1, k2, k3, k4, k5 = st.columns(5)
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
     k1.metric("Transactions", f"{n_total:,}")
     k2.metric("Flagged fraud", f"{int(y_pred.sum()):,}", delta=f"{100*y_pred.mean():.2f}%")
     k3.metric("Actual fraud", f"{n_actual_fraud:,}", delta=f"{100*n_actual_fraud/n_total:.2f}%")
@@ -181,6 +184,12 @@ if generate_btn:
     else:
         k4.metric("Precision", "N/A")
         k5.metric("Recall", "N/A")
+    k6.metric(
+        "Prediction latency",
+        f"{prediction_time * 1_000:.1f} ms",
+        f"{prediction_time * 1_000_000 / n_total:.1f} μs/txn",
+        delta_color="off",
+    )
 
     if n_actual_fraud > 0:
         r1, r2, r3 = st.columns(3)
