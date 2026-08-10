@@ -1299,19 +1299,19 @@ def compute_fraud_derived_features(
         "crd_num", "trans_dt", "trans_id", "trans_amt", "trans_mrch_nm", "auth_rgn_id"
     ])
 
-    r = rolling_base.rolling(index_column="trans_dt", period="1h", group_by="crd_num").agg(
+    r = rolling_base.rolling(index_column="trans_dt", period="1h", by="crd_num").agg(
         pl.col("trans_id").count().alias("txn_count_1hr"),
     )
     trans = trans.with_columns(r.get_column("txn_count_1hr").cast(pl.Int32))
     del r; gc.collect()
 
-    r = rolling_base.rolling(index_column="trans_dt", period="6h", group_by="crd_num").agg(
+    r = rolling_base.rolling(index_column="trans_dt", period="6h", by="crd_num").agg(
         pl.col("trans_id").count().alias("txn_count_6hr"),
     )
     trans = trans.with_columns(r.get_column("txn_count_6hr").cast(pl.Int32))
     del r; gc.collect()
 
-    r = rolling_base.rolling(index_column="trans_dt", period="24h", group_by="crd_num").agg([
+    r = rolling_base.rolling(index_column="trans_dt", period="24h", by="crd_num").agg([
         pl.col("trans_amt").std().alias("amt_stddev_24hr"),
         pl.col("trans_mrch_nm").n_unique().alias("unique_merchants_24hr"),
         pl.col("trans_amt").max().alias("_max_amt_24hr"),
@@ -1327,7 +1327,7 @@ def compute_fraud_derived_features(
         (pl.col("trans_amt") / (pl.col("_max_amt_24hr") + 1e-10)).alias("max_amt_ratio_24hr")
     ).drop("_max_amt_24hr")
 
-    r = rolling_base.rolling(index_column="trans_dt", period="7d", group_by="crd_num").agg(
+    r = rolling_base.rolling(index_column="trans_dt", period="7d", by="crd_num").agg(
         pl.col("auth_rgn_id").n_unique().alias("distinct_auth_regions_7d"),
     )
     trans = trans.with_columns(r.get_column("distinct_auth_regions_7d").cast(pl.Int32))
@@ -1393,7 +1393,7 @@ def compute_fraud_derived_features(
     joined = joined.sort("crd_num", "trans_date")
     result = joined.join_asof(
         dly_sorted, left_on="trans_date", right_on="aggr_dt",
-        by="crd_num", strategy="backward", check_sortedness=False,
+        by="crd_num", strategy="backward",
     )
     del joined, dly_sorted; gc.collect()
 

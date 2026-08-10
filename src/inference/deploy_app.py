@@ -1,7 +1,7 @@
 """
 Deploy the Fraud Scoring Dashboard as a Hopsworks Streamlit app.
 
-Uses app.py, scoring.py, and synth_utils.py from the project directory directly.
+Uses the app.py and synth_utils.py files from the project directory directly.
 
 Usage:
     python3 deploy_app.py
@@ -10,38 +10,24 @@ Usage:
 """
 
 import argparse
-from pathlib import Path
 
 import hopsworks
 
 
 APP_NAME = "fraud_scoring_dashboard"
+# Paths within HopsFS — the project directory where the files already live.
+# app.py adds ../utils to sys.path at startup so it can import synth_utils from
+# its sibling src/utils directory (the full src/ tree is present on HopsFS).
+APP_PATH = "Users/meb10000/debitcard/src/inference/app.py"
+REQUIREMENTS_PATH = "Users/meb10000/debitcard/app-requirements.txt"
 ENV_NAME = "debit"
 BASE_ENV_NAME = "python-app-pipeline"
-
-
-def repo_dataset_path(override=None):
-    if override:
-        return override.strip("/")
-
-    repo_dir = Path(__file__).resolve().parents[2]
-    try:
-        return repo_dir.relative_to("/hopsfs").as_posix()
-    except ValueError as error:
-        raise RuntimeError(
-            "Cannot infer the HopsFS repository path outside a Hopsworks mount. "
-            "Pass --repo-dir Users/<user>/debitcard."
-        ) from error
 
 
 def main():
     parser = argparse.ArgumentParser(description="Deploy fraud scoring Streamlit app to Hopsworks")
     parser.add_argument("--stop", action="store_true", help="Stop the app if running")
     parser.add_argument("--delete", action="store_true", help="Delete the app")
-    parser.add_argument(
-        "--repo-dir",
-        help="Project-relative HopsFS repository path. Inferred from /hopsfs when omitted.",
-    )
     args = parser.parse_args()
 
     print("Connecting to Hopsworks...")
@@ -68,10 +54,6 @@ def main():
             print(f"App '{APP_NAME}' not found.")
         return
 
-    repo_dir = repo_dataset_path(args.repo_dir)
-    app_path = f"{repo_dir}/src/inference/app.py"
-    requirements_path = f"{repo_dir}/app-requirements.txt"
-
     # Set up the 'debit' environment (clone from python-app-pipeline if needed)
     env_api = project.get_environment_api()
     env = env_api.get_environment(ENV_NAME)
@@ -83,27 +65,17 @@ def main():
             base_environment_name=BASE_ENV_NAME,
         )
         print(f"  Environment '{ENV_NAME}' created.")
+        print("Installing requirements (this takes a couple of minutes)...")
+        env.install_requirements(REQUIREMENTS_PATH, await_installation=True)
+        print("  Requirements installed.")
     else:
-        print(f"Environment '{ENV_NAME}' already exists.")
-
-    print("Applying pinned requirements (this takes a couple of minutes)...")
-    env.install_requirements(requirements_path, await_installation=True)
-    print("  Requirements installed.")
-
-    existing = apps.get_app(APP_NAME)
-    if existing is not None:
-        print(f"Replacing existing app '{APP_NAME}'...")
-        try:
-            existing.stop()
-        except Exception as error:
-            print(f"  Stop returned {type(error).__name__}; continuing with replacement.")
-        existing.delete()
+        print(f"Environment '{ENV_NAME}' already exists, skipping requirements install.")
 
     # Create and run app — reference app.py in its current location
     print(f"Creating app '{APP_NAME}'...")
     app = apps.create_app(
         name=APP_NAME,
-        app_path=app_path,
+        app_path=APP_PATH,
         environment=ENV_NAME,
         memory=2048,
         cores=1.0,

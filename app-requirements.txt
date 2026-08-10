@@ -1,4 +1,4 @@
-polars==1.40.1
-matplotlib==3.10.9
-joblib==1.5.3
-scikit-learn==1.8.0
+polars
+matplotlib
+joblib
+scikit-learn

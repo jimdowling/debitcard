@@ -141,9 +141,7 @@ def create_and_insert(fs, name, df, config, parents):
         statistics_config=False,
         parents=parents,
     )
-    writer = fg.multi_part_insert()
-    writer.insert(df)
-    fg.finalize_multi_part_insert()
+    fg.insert(df, write_options={"wait_for_job": True})
     print(f"  Inserted {len(df):,} rows into '{name}'.")
     return fg
 
