@@ -156,11 +156,14 @@ Train the streaming-specific Isolation Forest after the aggregate feature group
 contains at least 100 cards:
 
 ```bash
-python3 src/streaming-features/train_streaming_model.py
+python3 src/inference/deploy_streaming_app.py --prepare-only
 ```
 
-This registers `debitcard_streaming_isolation_forest`. It does not modify or use
-the batch feature view or the `fraud_isolation_forest` model.
+Then run `debitcard_streaming_model_train` from the Hopsworks Jobs UI. This
+registers `debitcard_streaming_isolation_forest`. It does not modify or use the
+batch feature view or the `fraud_isolation_forest` model. The preparation step
+creates the separate `debit-streaming` environment used by both the training job
+and streaming app.
 
 ### 5. EDA
 

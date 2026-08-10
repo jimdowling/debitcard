@@ -27,8 +27,14 @@ def repo_dataset_path(override=None):
 
 def main():
     parser = argparse.ArgumentParser(description="Deploy the streaming fraud dashboard")
-    parser.add_argument("--stop", action="store_true", help="Stop the streaming app")
-    parser.add_argument("--delete", action="store_true", help="Delete the streaming app")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--stop", action="store_true", help="Stop the streaming app")
+    action.add_argument("--delete", action="store_true", help="Delete the streaming app")
+    action.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Prepare the environment without creating the app",
+    )
     parser.add_argument(
         "--repo-dir",
         help="Project-relative HopsFS repository path. Inferred from /hopsfs when omitted.",
@@ -67,6 +73,8 @@ def main():
 
     environment.install_requirements(requirements_path, await_installation=True)
     print(f"Applied requirements to '{ENV_NAME}'.")
+    if args.prepare_only:
+        return
 
     existing = apps.get_app(APP_NAME)
     if existing is not None:
