@@ -2,19 +2,19 @@
 
 import argparse
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 import hopsworks
 import pandas as pd
 from hsfs.feature import Feature
 
-
 MODEL_NAME = "dbt_batch_fraud_features"
 FG_VERSION = 1
 DEFAULT_FETCH_SIZE = 25_000
+NULLABLE_INT_FEATURES = ["day_of_week", "is_weekend", "fraud_next_active_day"]
 
 
 FEATURES = [
@@ -54,7 +54,12 @@ FEATURES = [
 
 
 def default_dbt_project_dir(project) -> Path:
-    return Path(project.home_path) / "debitcard" / "src" / "dbt-fraud" / "fraud_batch_dbt"
+    project_home = Path(project.home_path)
+    hopsfs_mount = Path("/hopsfs")
+    if hopsfs_mount.is_dir():
+        project_root = Path("/Projects") / project.name
+        project_home = hopsfs_mount / project_home.relative_to(project_root)
+    return project_home / "debitcard" / "src" / "dbt-fraud" / "fraud_batch_dbt"
 
 
 def dbt_environment(project) -> dict[str, str]:
@@ -74,7 +79,7 @@ def dbt_environment(project) -> dict[str, str]:
     return env
 
 
-def run_dbt(project, dbt_project_dir: Path) -> None:
+def compile_dbt_sql(project, dbt_project_dir: Path) -> str:
     dbt = shutil.which("dbt")
     if dbt is None:
         raise RuntimeError(
@@ -85,21 +90,30 @@ def run_dbt(project, dbt_project_dir: Path) -> None:
         raise FileNotFoundError(f"dbt project not found: {dbt_project_dir}")
 
     with tempfile.TemporaryDirectory(prefix="debitcard-dbt-") as artifact_dir:
+        target_dir = Path(artifact_dir) / "target"
         command = [
             dbt,
-            "build",
+            "compile",
             "--project-dir",
             str(dbt_project_dir),
             "--profiles-dir",
             str(dbt_project_dir),
             "--target-path",
-            str(Path(artifact_dir) / "target"),
+            str(target_dir),
             "--log-path",
             str(Path(artifact_dir) / "logs"),
             "--select",
             MODEL_NAME,
         ]
         subprocess.run(command, check=True, env=dbt_environment(project))
+        compiled = list(
+            (target_dir / "compiled").rglob(f"{MODEL_NAME}.sql")
+        )
+        if len(compiled) != 1:
+            raise RuntimeError(
+                f"Expected one compiled dbt model for {MODEL_NAME}, found {compiled}"
+            )
+        return compiled[0].read_text()
 
 
 def feature_group(fs, source_fgs):
@@ -119,7 +133,12 @@ def feature_group(fs, source_fgs):
     )
 
 
-def ingest_view(project, fetch_size: int) -> int:
+def normalize_feature_types(frame: pd.DataFrame) -> pd.DataFrame:
+    frame[NULLABLE_INT_FEATURES] = frame[NULLABLE_INT_FEATURES].astype("Int32")
+    return frame
+
+
+def ingest_query(project, query: str, fetch_size: int) -> int:
     fs = project.get_feature_store()
     sources = [
         fs.get_feature_group("trans_crd_authrztn", version=1),
@@ -134,7 +153,7 @@ def ingest_view(project, fetch_size: int) -> int:
     schema = f"{project.name}_featurestore"
     connection = project.get_trino_api().connect(catalog="delta", schema=schema)
     cursor = connection.cursor()
-    cursor.execute(f'SELECT * FROM delta."{schema}"."{MODEL_NAME}"')
+    cursor.execute(query)
     columns = [column[0] for column in cursor.description]
     expected = [feature.name for feature in FEATURES]
     if columns != expected:
@@ -146,7 +165,9 @@ def ingest_view(project, fetch_size: int) -> int:
             rows = cursor.fetchmany(fetch_size)
             if not rows:
                 break
-            frame = pd.DataFrame.from_records(rows, columns=columns)
+            frame = normalize_feature_types(
+                pd.DataFrame.from_records(rows, columns=columns)
+            )
             writer.insert(
                 frame,
                 operation="upsert",
@@ -159,9 +180,8 @@ def ingest_view(project, fetch_size: int) -> int:
     cursor.close()
     connection.close()
     if row_count == 0:
-        raise RuntimeError(f"dbt model {MODEL_NAME} returned no rows")
+        raise RuntimeError(f"Compiled dbt model {MODEL_NAME} returned no rows")
 
-    fg.materialization_job.run(await_termination=True)
     return row_count
 
 
@@ -169,7 +189,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dbt-project-dir", type=Path)
     parser.add_argument("--fetch-size", type=int, default=DEFAULT_FETCH_SIZE)
-    parser.add_argument("--skip-dbt", action="store_true")
     args = parser.parse_args()
     if args.fetch_size < 1:
         parser.error("--fetch-size must be positive")
@@ -178,9 +197,8 @@ def main():
     dbt_project_dir = args.dbt_project_dir or default_dbt_project_dir(project)
     print(f"Project: {project.name}")
     print(f"dbt project: {dbt_project_dir}")
-    if not args.skip_dbt:
-        run_dbt(project, dbt_project_dir)
-    count = ingest_view(project, args.fetch_size)
+    query = compile_dbt_sql(project, dbt_project_dir)
+    count = ingest_query(project, query, args.fetch_size)
     print(f"Materialized {count:,} rows in {MODEL_NAME}_{FG_VERSION}")
 
 

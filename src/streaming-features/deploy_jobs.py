@@ -1,10 +1,12 @@
 """
 Create (but do not run) the Hopsworks jobs for the fraud system.
 
-  * debitcard_stream_producer   (PYTHON)  -- 24x7 producer, ~10 tx/s -> trans_crd_authrztn_online
+  * debitcard_stream_producer   (PYTHON)  -- 24x7 producer, ~5 tx/s -> trans_crd_authrztn_online
   * debitcard_streaming_aggr    (PYSPARK) -- 24x7 Structured Streaming windowed aggregations
   * debitcard_batch_features    (PYTHON)  -- scheduled baseline/reference features
   * debitcard_dbt_batch_fraud   (PYTHON)  -- dbt/Trino daily fraud features
+  * debitcard_superset_dashboard (PYTHON) -- Superset fraud analytics dashboard
+  * debitcard_governance_tags   (PYTHON)  -- EU AI Act governance tags
 
 The script files already live on HopsFS at the FUSE-mounted working directory, so
 no upload is needed -- we just reference their hdfs:/// paths. Local-module
@@ -28,6 +30,7 @@ STREAMING = "src/streaming-features"
 BATCH = "src/batch-features"
 UTILS = "src/utils"
 DBT = "src/dbt-fraud"
+GOVERNANCE = "src/governance"
 
 
 def p(relpath):
@@ -45,9 +48,9 @@ def main():
     producer = ja.get_configuration("PYTHON")
     producer["appPath"] = p(f"{STREAMING}/stream_producer.py")
     producer["files"] = ",".join([p(f"{UTILS}/synth_utils.py"), p(f"{BATCH}/generate_synth_data.py")])
-    producer["defaultArgs"] = "--rate 10 --fraud-rate 0.02"
+    producer["defaultArgs"] = "--rate 5 --fraud-rate 0.02"
     producer["environmentName"] = "python-feature-pipeline"
-    producer["resourceConfig"]["memory"] = 4096
+    producer["resourceConfig"]["memory"] = 2048
     ja.create_job("debitcard_stream_producer", producer)
 
     # --- 2. Streaming aggregations (PYSPARK, 24x7) ----------------------------
@@ -71,17 +74,29 @@ def main():
 
     dbt = ja.get_configuration("PYTHON")
     dbt["appPath"] = p(f"{DBT}/run_dbt_batch_features.py")
-    dbt_project_dir = f"{project.home_path}/debitcard/{DBT}/fraud_batch_dbt"
-    dbt["defaultArgs"] = f"--dbt-project-dir {dbt_project_dir}"
     dbt["environmentName"] = "debitcard-dbt"
     dbt["resourceConfig"]["memory"] = 4096
     ja.create_job("debitcard_dbt_batch_fraud", dbt)
 
-    print("\nCreated 4 jobs (not started):")
+    dashboard = ja.get_configuration("PYTHON")
+    dashboard["appPath"] = p(f"{DBT}/build_superset_dashboard.py")
+    dashboard["environmentName"] = "python-feature-pipeline"
+    dashboard["resourceConfig"]["memory"] = 2048
+    ja.create_job("debitcard_superset_dashboard", dashboard)
+
+    governance = ja.get_configuration("PYTHON")
+    governance["appPath"] = p(f"{GOVERNANCE}/apply_eu_ai_act_tags.py")
+    governance["environmentName"] = "python-feature-pipeline"
+    governance["resourceConfig"]["memory"] = 2048
+    ja.create_job("debitcard_governance_tags", governance)
+
+    print("\nCreated 6 jobs (not started):")
     print("  - debitcard_stream_producer (PYTHON, 24x7)")
     print("  - debitcard_streaming_aggr  (PYSPARK, 24x7)")
     print("  - debitcard_batch_features  (PYTHON, schedule nightly)")
     print("  - debitcard_dbt_batch_fraud (PYTHON, schedule after source ingestion)")
+    print("  - debitcard_superset_dashboard (PYTHON, run after dbt batch job)")
+    print("  - debitcard_governance_tags (PYTHON, run after creating artifacts)")
 
 
 if __name__ == "__main__":

@@ -30,12 +30,14 @@ detector, and serves a scoring dashboard.
 │   ├── streaming-features/   # Real-time feature pipelines + job deployment
 │   │   ├── stream_producer.py      # 24x7 producer -> trans_crd_authrztn_online
 │   │   ├── streaming_aggregations.py   # PySpark structured streaming aggregates
-│   │   └── deploy_jobs.py          # Create the 3 Hopsworks jobs
+│   │   └── deploy_jobs.py          # Create the 6 Hopsworks jobs
 │   ├── train/                # Training pipeline
 │   │   └── train.py                # Feature view, split, train IF, register model
-│   └── inference/            # Inference / serving
-│       ├── app.py                  # Streamlit scoring dashboard
-│       └── deploy_app.py           # Deploy app.py as a Hopsworks app
+│   ├── inference/            # Inference / serving
+│   │   ├── app.py                  # Streamlit scoring dashboard
+│   │   └── deploy_app.py           # Deploy app.py as a Hopsworks app
+│   └── governance/           # Artifact governance metadata
+│       └── apply_eu_ai_act_tags.py # EU AI Act schema and realistic tag values
 ├── cc_authrztn_dashboard/    # Standalone dashboards for trans_crd_authrztn
 │   ├── app.py                      # Streamlit exploratory dashboard
 │   ├── deploy.py                   # Deploy app.py as a Hopsworks app
@@ -84,7 +86,7 @@ uv pip install --python $PY -r training-requirements.txt   # for EDA + training
 When running scripts locally (outside a Hopsworks job), put the source dirs on the path:
 
 ```bash
-export PYTHONPATH="src/utils:src/batch-features:src/streaming-features:src/train:src/inference"
+export PYTHONPATH="src/utils:src/batch-features:src/streaming-features:src/train:src/inference:src/governance"
 ```
 
 (The scripts also self-bootstrap this, so plain `python3 src/.../script.py` works too.)
@@ -172,17 +174,34 @@ python3 src/dbt-fraud/build_superset_dashboard.py
 ### 5. Streaming features (deployed Hopsworks jobs)
 
 ```bash
-python3 src/streaming-features/deploy_jobs.py     # create the 4 jobs (not started)
+python3 src/streaming-features/deploy_jobs.py     # create the 6 jobs (not started)
 ```
 
-Creates `debitcard_stream_producer` (PYTHON, 24x7), `debitcard_streaming_aggr`
-(PYSPARK, 24x7), `debitcard_batch_features` (PYTHON, scheduled), and
-`debitcard_dbt_batch_fraud` (PYTHON, scheduled). The producer and aggregator must
-run as deployed jobs because Kafka and Structured Streaming are not supported in
-the terminal Spark session. Start the producer before the aggregator. Schedule
-the dbt job after source feature ingestion.
+Creates `debitcard_stream_producer` (PYTHON, 24x7 at 5 rows per second), `debitcard_streaming_aggr`
+(PYSPARK, 24x7), `debitcard_batch_features` (PYTHON, scheduled),
+`debitcard_dbt_batch_fraud` (PYTHON, scheduled),
+`debitcard_superset_dashboard` (PYTHON, on demand), and
+`debitcard_governance_tags` (PYTHON, on demand). The producer and aggregator
+must run as deployed jobs because Kafka and Structured Streaming are not
+supported in the terminal Spark session. Start the producer before the
+aggregator. Schedule the dbt job after source feature ingestion.
 
-### 6. EDA
+### 6. EU AI Act governance tags
+
+Register the global `eu_ai_act` tag schema and attach a realistic assessment to
+the example's feature groups and registered fraud models:
+
+```bash
+python3 src/governance/apply_eu_ai_act_tags.py
+```
+
+Creating the global schema requires the Hopsworks platform-administrator role.
+The example classifies the system as minimal or no risk because Annex III point
+5(b) excludes financial-fraud detection from its high-risk creditworthiness use
+case. The tag records human oversight and requires reassessment if the output is
+later used for creditworthiness or independent denial of an essential service.
+
+### 7. EDA
 
 ```bash
 PY=/srv/hops/venv/bin/python3
@@ -192,7 +211,7 @@ cd src/notebooks
 $PY -m papermill eda.ipynb eda_output.ipynb --no-progress-bar
 ```
 
-### 7. Training pipeline
+### 8. Training pipeline
 
 ```bash
 python3 src/train/train.py
@@ -202,7 +221,7 @@ Builds the feature view, takes an 80/20 split, trains the Isolation Forest
 (+ HistGradientBoosting stacker), evaluates, saves plots, and registers the
 `fraud_isolation_forest` model in the Model Registry.
 
-### 8. Inference — scoring dashboard
+### 9. Inference — scoring dashboard
 
 ```bash
 python3 src/inference/deploy_app.py            # deploy + start the Streamlit app

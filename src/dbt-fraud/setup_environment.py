@@ -4,7 +4,6 @@ import argparse
 
 import hopsworks
 
-
 ENVIRONMENT_NAME = "debitcard-dbt"
 BASE_ENVIRONMENT_NAME = "pandas-training-pipeline"
 
@@ -21,11 +20,19 @@ def main():
         action="store_true",
         help="Install requirements in an environment that already exists.",
     )
+    parser.add_argument(
+        "--recreate",
+        action="store_true",
+        help="Delete and recreate the environment before installing requirements.",
+    )
     args = parser.parse_args()
 
     project = hopsworks.login()
     env_api = project.get_environment_api()
     environment = env_api.get_environment(ENVIRONMENT_NAME)
+    if environment is not None and args.recreate:
+        environment.delete()
+        environment = None
     created = environment is None
     if created:
         environment = env_api.create_environment(

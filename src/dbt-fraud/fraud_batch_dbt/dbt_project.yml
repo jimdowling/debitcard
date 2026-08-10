@@ -8,5 +8,5 @@ clean-targets: ["target", "dbt_packages"]
 
 models:
   debitcard_fraud:
-    +materialized: view
+    +materialized: ephemeral
     +on_schema_change: fail

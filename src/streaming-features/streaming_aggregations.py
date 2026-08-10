@@ -40,10 +40,14 @@ different --window-minutes writing to versioned/renamed output FGs.
 import argparse
 import time
 
+import hopsworks
+from hopsworks import build_spark
+from hsfs.core import kafka_engine
+from hsfs.feature import Feature
 from pyspark.sql.avro.functions import from_avro
 from pyspark.sql.functions import (
-    avg,
     approx_count_distinct,
+    avg,
     coalesce,
     col,
     count,
@@ -56,11 +60,6 @@ from pyspark.sql.functions import max as smax
 from pyspark.sql.functions import min as smin
 from pyspark.sql.functions import stddev as sstddev
 from pyspark.sql.functions import sum as ssum
-
-import hopsworks
-from hopsworks import build_spark
-from hsfs.feature import Feature
-from hsfs.core import kafka_engine
 
 SOURCE_FG_NAME = "trans_crd_authrztn_online"
 OUTPUT_FG_NAME = "card_realtime_aggr_online"
@@ -128,7 +127,7 @@ def build_stream(spark, fs, args):
     # headers, keep only this source FG's records, then Avro-decode them with this
     # FG's schema -- otherwise we'd decode other FGs' rows (including our own output)
     # with the wrong schema.
-    kafka_cfg = kafka_engine.get_kafka_config(
+    kafka_cfg = kafka_engine._get_kafka_config(
         src_fg.feature_store_id, {"internal_kafka": True}, engine="spark"
     )
     raw = (
@@ -212,7 +211,7 @@ def main():
     args = p.parse_args()
 
     spark = build_spark("debitcard_streaming_aggr")
-    # This stream is low-volume (~10 rows/s). The Spark default of 200 shuffle
+    # This stream is low-volume (~5 rows/s). The Spark default of 200 shuffle
     # partitions creates ~200 near-empty tasks AND 200 state-store partitions that
     # are committed every micro-batch (~10s of commitTime), driving batch latency
     # to ~19s on a single executor core. Match partitions to the data volume / one

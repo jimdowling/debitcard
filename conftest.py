@@ -16,6 +16,7 @@ for _sub in (
     "batch-features",
     "streaming-features",
     "dbt-fraud",
+    "governance",
     "train",
     "inference",
 ):

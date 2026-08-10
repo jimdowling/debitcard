@@ -4,7 +4,6 @@ import json
 
 import hopsworks
 
-
 FG_NAME = "dbt_batch_fraud_features"
 FG_VERSION = 1
 DASHBOARD_TITLE = "Debit Card Batch Fraud Analytics"
@@ -66,10 +65,20 @@ def ensure_dataset(api, database_id, schema):
     )["id"]
 
 
-def replace_chart(api, dataset_id, name, viz_type, params):
+def ensure_chart(api, dataset_id, name, viz_type, params):
     for chart in list_all(api, "chart"):
-        if chart.get("slice_name") == name:
-            api.delete_chart(chart["id"])
+        chart_dataset_id = chart.get("datasource_id")
+        same_dataset = chart_dataset_id is None or chart_dataset_id == dataset_id
+        if chart.get("slice_name") == name and same_dataset:
+            api.update_chart(
+                chart["id"],
+                slice_name=name,
+                viz_type=viz_type,
+                datasource_id=dataset_id,
+                datasource_type="table",
+                params=json.dumps(params),
+            )
+            return chart["id"]
     return api.create_chart(
         slice_name=name,
         viz_type=viz_type,
@@ -269,7 +278,7 @@ def main():
     charts = {}
     for key, (name, viz_type, params) in specs.items():
         charts[key] = (
-            replace_chart(api, dataset_id, name, viz_type, params),
+            ensure_chart(api, dataset_id, name, viz_type, params),
             name,
         )
     dashboard_id = ensure_dashboard(api, charts)
