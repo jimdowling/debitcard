@@ -83,8 +83,7 @@ def compile_dbt_sql(project, dbt_project_dir: Path) -> str:
     dbt = shutil.which("dbt")
     if dbt is None:
         raise RuntimeError(
-            "dbt is not installed. Run setup_environment.py and execute this job "
-            "with the debitcard-dbt environment."
+            "dbt is not installed. Run this job with the dbt-pipeline environment."
         )
     if not (dbt_project_dir / "dbt_project.yml").is_file():
         raise FileNotFoundError(f"dbt project not found: {dbt_project_dir}")

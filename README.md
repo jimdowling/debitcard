@@ -24,7 +24,6 @@ detector, and serves a scoring dashboard.
 │   │   └── compute_batch_features.py    # Slow-moving baselines for online lookup
 │   ├── dbt-fraud/            # dbt/Trino batch fraud pipeline + dashboard
 │   │   ├── fraud_batch_dbt/         # dbt project, SQL model, and tests
-│   │   ├── setup_environment.py     # Clone training env + install dbt
 │   │   ├── run_dbt_batch_features.py # SQL model -> Hopsworks feature group
 │   │   └── build_superset_dashboard.py # Superset fraud analytics
 │   ├── streaming-features/   # Real-time feature pipelines + job deployment
@@ -62,7 +61,6 @@ detector, and serves a scoring dashboard.
 ├── requirements.txt          # Data-generation / feature deps
 ├── training-requirements.txt # Training + EDA deps
 ├── app-requirements.txt      # Streamlit app deps
-├── dbt-requirements.txt      # dbt-core and dbt-trino deps
 ├── streaming-app-requirements.txt # Streaming Streamlit app deps
 └── test-requirements.txt     # Test deps
 ```
@@ -149,15 +147,11 @@ python3 src/batch-features/compute_batch_features.py --dry-run
 
 ### 4. dbt/Trino batch fraud features
 
-Clone `pandas-training-pipeline` and install dbt into the project-specific
-`debitcard-dbt` environment:
+Runs in the stock `dbt-pipeline` environment, which already ships `dbt-core` and
+`dbt-trino`. No environment needs to be built. The pipeline expects this
+repository at `<project home>/debitcard`.
 
-```bash
-python3 src/dbt-fraud/setup_environment.py
-```
-
-The setup expects this repository at `<project home>/debitcard`. Build and test
-the SQL model in Trino, then ingest its output as the offline
+Build the SQL model in Trino and ingest its output as the offline
 `dbt_batch_fraud_features` feature group:
 
 ```bash

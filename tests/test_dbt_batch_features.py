@@ -2,7 +2,6 @@ from pathlib import Path
 
 import pandas as pd
 import run_dbt_batch_features as pipeline
-import setup_environment
 
 
 class FakeTrinoApi:
@@ -69,12 +68,6 @@ def test_feature_schema_has_unique_names_and_expected_keys():
         "feature_ts",
     ]
     assert names[-1] == "fraud_next_active_day"
-
-
-def test_requirements_path_is_project_relative():
-    assert setup_environment.requirements_path(FakeProject()) == (
-        "Users/admin/debitcard/dbt-requirements.txt"
-    )
 
 
 def test_hopsworks_relation_macro_does_not_read_restricted_system_catalog():

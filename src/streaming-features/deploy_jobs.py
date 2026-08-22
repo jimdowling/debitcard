@@ -100,7 +100,7 @@ def main():
     # --- 5. dbt/Trino batch fraud features (PYTHON, scheduled) ----------------
     dbt = ja.get_configuration("PYTHON")
     dbt["appPath"] = p(f"{DBT}/run_dbt_batch_features.py")
-    dbt["environmentName"] = "debitcard-dbt"
+    dbt["environmentName"] = "dbt-pipeline"
     dbt["resourceConfig"]["memory"] = 4096
     ja.create_job("debitcard_dbt_batch_fraud", dbt)
 
