@@ -4,6 +4,7 @@ Create (but do not run) the Hopsworks jobs for the fraud system.
   * debitcard_stream_producer   (PYTHON)  -- 24x7 producer, ~5 tx/s -> trans_crd_authrztn_online
   * debitcard_streaming_aggr    (PYSPARK) -- 24x7 Structured Streaming windowed aggregations
   * debitcard_batch_features    (PYTHON)  -- scheduled baseline/reference features
+  * debitcard_streaming_model_train (PYTHON) -- train the streaming-only model
   * debitcard_dbt_batch_fraud   (PYTHON)  -- dbt/Trino daily fraud features
   * debitcard_superset_dashboard (PYTHON) -- Superset fraud analytics dashboard
   * debitcard_governance_tags   (PYTHON)  -- EU AI Act governance tags
@@ -15,6 +16,8 @@ via the job `files` field so the backend co-locates them with the app for import
 
 Run:  python3 deploy_jobs.py
 """
+
+import argparse
 
 import hopsworks
 
@@ -37,10 +40,24 @@ def p(relpath):
     return f"{HDFS_DIR}/{relpath}"
 
 
+def repo_hdfs_dir(home_path, override=None):
+    if override:
+        return override.rstrip("/")
+    # home_path is /Projects/<project>/Users/<user>, where the repo is checked out.
+    return f"hdfs://{home_path}/debitcard"
+
+
 def main():
     global HDFS_DIR
+    parser = argparse.ArgumentParser(description="Create the debit card streaming jobs")
+    parser.add_argument(
+        "--repo-dir",
+        help="HDFS URI of the repository. Derived from the project home when omitted.",
+    )
+    args = parser.parse_args()
+
     project = hopsworks.login()
-    HDFS_DIR = f"hdfs://{project.home_path}/debitcard"
+    HDFS_DIR = repo_hdfs_dir(project.home_path, args.repo_dir)
     print(f"Project: {project.name}  HDFS dir: {HDFS_DIR}")
     ja = project.get_job_api()
 
@@ -72,28 +89,40 @@ def main():
     batch["resourceConfig"]["memory"] = 8192  # reads ~5M rows of offline history
     ja.create_job("debitcard_batch_features", batch)
 
+    # --- 4. Streaming model training (PYTHON, on demand) ----------------------
+    training = ja.get_configuration("PYTHON")
+    training["appPath"] = p(f"{STREAMING}/train_streaming_model.py")
+    training["files"] = p(f"{STREAMING}/streaming_model.py")
+    training["environmentName"] = "debit-streaming-train"
+    training["resourceConfig"]["memory"] = 4096
+    ja.create_job("debitcard_streaming_model_train", training)
+
+    # --- 5. dbt/Trino batch fraud features (PYTHON, scheduled) ----------------
     dbt = ja.get_configuration("PYTHON")
     dbt["appPath"] = p(f"{DBT}/run_dbt_batch_features.py")
     dbt["environmentName"] = "debitcard-dbt"
     dbt["resourceConfig"]["memory"] = 4096
     ja.create_job("debitcard_dbt_batch_fraud", dbt)
 
+    # --- 6. Superset fraud dashboard (PYTHON, on demand) ----------------------
     dashboard = ja.get_configuration("PYTHON")
     dashboard["appPath"] = p(f"{DBT}/build_superset_dashboard.py")
     dashboard["environmentName"] = "python-feature-pipeline"
     dashboard["resourceConfig"]["memory"] = 2048
     ja.create_job("debitcard_superset_dashboard", dashboard)
 
+    # --- 7. EU AI Act governance tags (PYTHON, on demand) ---------------------
     governance = ja.get_configuration("PYTHON")
     governance["appPath"] = p(f"{GOVERNANCE}/apply_eu_ai_act_tags.py")
     governance["environmentName"] = "python-feature-pipeline"
     governance["resourceConfig"]["memory"] = 2048
     ja.create_job("debitcard_governance_tags", governance)
 
-    print("\nCreated 6 jobs (not started):")
+    print("\nCreated 7 jobs (not started):")
     print("  - debitcard_stream_producer (PYTHON, 24x7)")
     print("  - debitcard_streaming_aggr  (PYSPARK, 24x7)")
     print("  - debitcard_batch_features  (PYTHON, schedule nightly)")
+    print("  - debitcard_streaming_model_train (PYTHON, run on demand)")
     print("  - debitcard_dbt_batch_fraud (PYTHON, schedule after source ingestion)")
     print("  - debitcard_superset_dashboard (PYTHON, run after dbt batch job)")
     print("  - debitcard_governance_tags (PYTHON, run after creating artifacts)")
