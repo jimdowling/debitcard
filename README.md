@@ -25,12 +25,16 @@ detector, and serves a scoring dashboard.
 │   ├── streaming-features/   # Real-time feature pipelines + job deployment
 │   │   ├── stream_producer.py      # 24x7 producer -> trans_crd_authrztn_online
 │   │   ├── streaming_aggregations.py   # PySpark structured streaming aggregates
-│   │   └── deploy_jobs.py          # Create the 3 Hopsworks jobs
+│   │   ├── streaming_model.py     # Streaming model features, training, and scoring
+│   │   ├── train_streaming_model.py  # Train from the online aggregate snapshot
+│   │   └── deploy_jobs.py          # Create the 4 Hopsworks jobs
 │   ├── train/                # Training pipeline
 │   │   └── train.py                # Feature view, split, train IF, register model
 │   └── inference/            # Inference / serving
 │       ├── app.py                  # Streamlit scoring dashboard
-│       └── deploy_app.py           # Deploy app.py as a Hopsworks app
+│       ├── deploy_app.py           # Deploy app.py as a Hopsworks app
+│       ├── streaming-app.py        # Live dashboard over streaming features
+│       └── deploy_streaming_app.py # Deploy the independent streaming app
 ├── cc_authrztn_dashboard/    # Standalone dashboards for trans_crd_authrztn
 │   ├── app.py                      # Streamlit exploratory dashboard
 │   ├── deploy.py                   # Deploy app.py as a Hopsworks app
@@ -51,6 +55,7 @@ detector, and serves a scoring dashboard.
 ├── requirements.txt          # Data-generation / feature deps
 ├── training-requirements.txt # Training + EDA deps
 ├── app-requirements.txt      # Streamlit app deps
+├── streaming-app-requirements.txt # Streaming Streamlit app deps
 └── test-requirements.txt     # Test deps
 ```
 
@@ -137,14 +142,28 @@ python3 src/batch-features/compute_batch_features.py --dry-run
 ### 4. Streaming features (deployed Hopsworks jobs)
 
 ```bash
-python3 src/streaming-features/deploy_jobs.py     # create the 3 jobs (not started)
+python3 src/streaming-features/deploy_jobs.py     # create the 4 jobs (not started)
 ```
 
 Creates `debitcard_stream_producer` (PYTHON, 24x7), `debitcard_streaming_aggr`
-(PYSPARK, 24x7), and `debitcard_batch_features` (PYTHON, scheduled). The producer
-and aggregator must run as deployed jobs (Kafka + Structured Streaming are not
-supported in the terminal Spark session). Start/schedule them from the Hopsworks
-Jobs UI.
+(PYSPARK, 24x7), `debitcard_batch_features` (PYTHON, scheduled), and
+`debitcard_streaming_model_train` (PYTHON, on demand). The producer and
+aggregator must run as deployed jobs because Kafka and Structured Streaming are
+not supported in the terminal Spark session. Start or schedule them from the
+Hopsworks Jobs UI.
+
+Train the streaming-specific Isolation Forest after the aggregate feature group
+contains at least 100 cards:
+
+```bash
+python3 src/inference/deploy_streaming_app.py --prepare-only
+```
+
+Then run `debitcard_streaming_model_train` from the Hopsworks Jobs UI. This
+registers `debitcard_streaming_isolation_forest`. It does not modify or use the
+batch feature view or the `fraud_isolation_forest` model. The preparation step
+creates `debit-streaming-train` from the feature-pipeline image for the training
+job and `debit-streaming` from the app-pipeline image for Streamlit.
 
 ### 5. EDA
 
@@ -173,6 +192,20 @@ python3 src/inference/deploy_app.py            # deploy + start the Streamlit ap
 python3 src/inference/deploy_app.py --stop     # stop
 python3 src/inference/deploy_app.py --delete   # delete
 ```
+
+### 8. Streaming inference dashboard
+
+```bash
+python3 src/inference/deploy_streaming_app.py            # deploy + start
+python3 src/inference/deploy_streaming_app.py --stop     # stop
+python3 src/inference/deploy_streaming_app.py --delete   # delete
+```
+
+The streaming dashboard is a separate Hopsworks app named
+`fraud_streaming_dashboard`. It polls `card_realtime_aggr_online`, scores the
+current per-card snapshot, and reports online-read, model-prediction,
+per-card, and combined latency. The original `app.py`, its feature pipelines,
+and its training pipeline remain independent.
 
 ## Dashboards
 

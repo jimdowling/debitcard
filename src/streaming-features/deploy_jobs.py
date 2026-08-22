@@ -1,9 +1,10 @@
 """
-Create (but do not run) the three Hopsworks jobs for the real-time fraud system.
+Create (but do not run) the Hopsworks jobs for the real-time fraud system.
 
   * debitcard_stream_producer   (PYTHON)  -- 24x7 producer, ~10 tx/s -> trans_crd_authrztn_online
   * debitcard_streaming_aggr    (PYSPARK) -- 24x7 Structured Streaming windowed aggregations
   * debitcard_batch_features    (PYTHON)  -- scheduled baseline/reference features
+  * debitcard_streaming_model_train (PYTHON) -- train the streaming-only model
 
 The script files already live on HopsFS at the FUSE-mounted working directory, so
 no upload is needed -- we just reference their hdfs:/// paths. Local-module
@@ -12,6 +13,9 @@ via the job `files` field so the backend co-locates them with the app for import
 
 Run:  python3 deploy_jobs.py
 """
+
+import argparse
+from pathlib import Path
 
 import hopsworks
 
@@ -32,10 +36,32 @@ def p(relpath):
     return f"{HDFS_DIR}/{relpath}"
 
 
+def repo_hdfs_dir(project_name, override=None):
+    if override:
+        return override.rstrip("/")
+
+    repo_dir = Path(__file__).resolve().parents[2]
+    try:
+        project_relative = repo_dir.relative_to("/hopsfs")
+    except ValueError as error:
+        raise RuntimeError(
+            "Cannot infer the HopsFS repository path outside a Hopsworks mount. "
+            "Pass --repo-dir hdfs:///Projects/<project>/Users/<user>/debitcard."
+        ) from error
+    return f"hdfs:///Projects/{project_name}/{project_relative.as_posix()}"
+
+
 def main():
     global HDFS_DIR
+    parser = argparse.ArgumentParser(description="Create the debit card streaming jobs")
+    parser.add_argument(
+        "--repo-dir",
+        help="HDFS URI of the repository. Inferred from /hopsfs when omitted.",
+    )
+    args = parser.parse_args()
+
     project = hopsworks.login()
-    HDFS_DIR = f"hdfs:///Projects/{project.name}/Users/meb10000/debitcard"
+    HDFS_DIR = repo_hdfs_dir(project.name, args.repo_dir)
     print(f"Project: {project.name}  HDFS dir: {HDFS_DIR}")
     ja = project.get_job_api()
 
@@ -67,10 +93,19 @@ def main():
     batch["resourceConfig"]["memory"] = 8192  # reads ~5M rows of offline history
     ja.create_job("debitcard_batch_features", batch)
 
-    print("\nCreated 3 jobs (not started):")
+    # --- 4. Streaming model training (PYTHON, on demand) ----------------------
+    training = ja.get_configuration("PYTHON")
+    training["appPath"] = p(f"{STREAMING}/train_streaming_model.py")
+    training["files"] = p(f"{STREAMING}/streaming_model.py")
+    training["environmentName"] = "debit-streaming-train"
+    training["resourceConfig"]["memory"] = 4096
+    ja.create_job("debitcard_streaming_model_train", training)
+
+    print("\nCreated 4 jobs (not started):")
     print("  - debitcard_stream_producer (PYTHON, 24x7)")
     print("  - debitcard_streaming_aggr  (PYSPARK, 24x7)")
     print("  - debitcard_batch_features  (PYTHON, schedule nightly)")
+    print("  - debitcard_streaming_model_train (PYTHON, run on demand)")
 
 
 if __name__ == "__main__":
