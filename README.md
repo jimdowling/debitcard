@@ -25,6 +25,8 @@ detector, and serves a scoring dashboard.
 │   ├── dbt-fraud/            # dbt/Trino batch fraud pipeline + dashboard
 │   │   ├── fraud_batch_dbt/         # dbt project, SQL model, and tests
 │   │   ├── run_dbt_batch_features.py # SQL model -> Hopsworks feature group
+│   │   ├── dbt_run_graph.py         # dbt artifacts -> run_graph.json + execution_graph.html
+│   │   ├── vendor/                  # cytoscape.js + dagre, inlined into the graph page
 │   │   └── build_superset_dashboard.py # Superset fraud analytics
 │   ├── streaming-features/   # Real-time feature pipelines + job deployment
 │   │   ├── stream_producer.py      # 24x7 producer -> trans_crd_authrztn_online
@@ -163,6 +165,24 @@ velocity, amount, decline and diversity features, trailing 7/30-active-day
 features, and a nullable next-active-day fraud label. Trino credentials and the
 cluster CA are obtained from the logged-in Hopsworks project at runtime and are
 not stored in the repository.
+
+The run is `dbt compile` (model SQL), `dbt build` (data tests), then the Trino
+to feature-group ingestion. Each invocation writes its dbt artifacts into its
+own target directory so a later run never overwrites `run_results.json`:
+`Resources/dbt_runs/<job name>/<execution id>/` inside a Hopsworks job,
+`src/dbt-fraud/artifacts/run-<timestamp>/` elsewhere, or the path given with
+`--target-dir`. Besides the standard dbt artifacts (`manifest.json`,
+`run_results.json`, `compiled/`, `logs/dbt.log`) the directory gets:
+
+- `run_graph.json`: manifest and run results joined on `unique_id` into one
+  stable document (DAG, per-node status, timing, failing-row counts, compiled
+  SQL, plus the ingestion step as an external node).
+- `execution_graph.html`: a self-contained cytoscape.js page over
+  `run_graph.json` (dagre layout, nodes colored by status, tests attached to
+  their model, side panel with compiled SQL, timing and errors). The vendored
+  cytoscape/dagre libraries in `src/dbt-fraud/vendor/` are inlined, so the page
+  opens anywhere, including the Hopsworks dataset browser and the
+  `Execution graph` dialog on the job's executions page.
 
 Create or refresh the Superset dashboard after the feature group is materialized:
 

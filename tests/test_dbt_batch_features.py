@@ -45,6 +45,39 @@ def test_default_dbt_project_uses_hopsfs_mount_in_jobs(monkeypatch):
     )
 
 
+def test_default_target_dir_is_execution_scoped_in_jobs(monkeypatch):
+    monkeypatch.setenv("HOPSWORKS_JOB_NAME", "debitcard_dbt_batch_fraud")
+    monkeypatch.setenv("HOPSWORKS_JOB_EXECUTION_ID", "42")
+    monkeypatch.setattr(
+        pipeline.Path,
+        "is_dir",
+        lambda path: path == pipeline.Path("/hopsfs"),
+    )
+
+    assert pipeline.default_target_dir() == Path(
+        "/hopsfs/Resources/dbt_runs/debitcard_dbt_batch_fraud/42"
+    )
+
+
+def test_default_target_dir_falls_back_to_local_run_dir(monkeypatch):
+    monkeypatch.delenv("HOPSWORKS_JOB_NAME", raising=False)
+    monkeypatch.delenv("HOPSWORKS_JOB_EXECUTION_ID", raising=False)
+
+    target = pipeline.default_target_dir()
+
+    assert target.parent == Path(pipeline.__file__).resolve().parent / "artifacts"
+    assert target.name.startswith("run-")
+
+
+def test_dbt_invocations_write_artifacts_into_the_run_target_dir():
+    args = pipeline.dbt_args("build", Path("/proj"), Path("/runs/7"))
+
+    assert args[0] == "build"
+    assert args[args.index("--target-path") + 1] == "/runs/7"
+    assert args[args.index("--log-path") + 1] == "/runs/7/logs"
+    assert args[args.index("--select") + 1] == pipeline.MODEL_NAME
+
+
 def test_environment_uses_project_scoped_trino_credentials(monkeypatch):
     monkeypatch.setenv("UNRELATED", "preserved")
     env = pipeline.dbt_environment(FakeProject())

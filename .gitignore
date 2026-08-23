@@ -76,6 +76,9 @@ docs/_build/
 target/
 **/.user.yml
 
+# Local dbt invocation artifacts (run_dbt_batch_features.py --target-dir fallback)
+src/dbt-fraud/artifacts/
+
 # Jupyter Notebook
 .ipynb_checkpoints
 

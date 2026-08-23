@@ -100,6 +100,16 @@ def main():
     # --- 5. dbt/Trino batch fraud features (PYTHON, scheduled) ----------------
     dbt = ja.get_configuration("PYTHON")
     dbt["appPath"] = p(f"{DBT}/run_dbt_batch_features.py")
+    # dbt_run_graph renders the execution graph; the vendored cytoscape/dagre
+    # libraries are inlined into it, so they ride along as plain job files.
+    dbt["files"] = ",".join(
+        [
+            p(f"{DBT}/dbt_run_graph.py"),
+            p(f"{DBT}/vendor/cytoscape.min.js"),
+            p(f"{DBT}/vendor/dagre.min.js"),
+            p(f"{DBT}/vendor/cytoscape-dagre.min.js"),
+        ]
+    )
     dbt["environmentName"] = "dbt-pipeline"
     dbt["resourceConfig"]["memory"] = 4096
     ja.create_job("debitcard_dbt_batch_fraud", dbt)
