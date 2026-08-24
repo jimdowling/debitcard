@@ -66,7 +66,9 @@ def upload_sources(project) -> dict[str, str]:
     """
     dataset_api = project.get_dataset_api()
     remote = {}
-    for local in ["eu_ai_act.py"] + [s[1] for s in STAGES]:
+    # predictor.py is not a stage script, but deploy.py passes it to
+    # model.deploy() as script_file, so it has to be staged too.
+    for local in ["eu_ai_act.py", "predictor.py"] + [s[1] for s in STAGES]:
         path = os.path.join(HERE, local) if local == "eu_ai_act.py" else os.path.join(JOBS_DIR, local)
         uploaded = dataset_api.upload(path, UPLOAD_DIR, overwrite=True)
         remote[local] = f"/Projects/{project.name}/{uploaded}"

@@ -14,7 +14,10 @@ answers every question or is rejected.
 from __future__ import annotations
 
 
-SCHEMA_NAME = "eu_ai_act"
+# Renamed from "eu_ai_act": that global schema name is already registered by
+# src/governance/apply_eu_ai_act_tags.py with a different (incompatible) shape,
+# and tag schemas are cluster-wide singletons.
+SCHEMA_NAME = "eu_ai_act_credit"
 
 DRAFT7 = "http://json-schema.org/draft-07/schema#"
 
