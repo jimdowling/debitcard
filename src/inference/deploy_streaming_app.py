@@ -29,13 +29,18 @@ def repo_dataset_path(override=None):
 
 def prepare_environment(environment_api, name, base_name, description, requirements):
     environment = environment_api.get_environment(name)
-    if environment is None:
-        environment = environment_api.create_environment(
-            name,
-            description=description,
-            base_environment_name=base_name,
-        )
-        print(f"Created environment '{name}'.")
+    if environment is not None:
+        # Re-applying requirements to an environment that already has them
+        # fails server-side with 'rawLibraries is null', which would make every
+        # run after the first one abort before the app is deployed.
+        print(f"Environment '{name}' already exists; keeping its libraries.")
+        return environment
+    environment = environment_api.create_environment(
+        name,
+        description=description,
+        base_environment_name=base_name,
+    )
+    print(f"Created environment '{name}'.")
     environment.install_requirements(requirements, await_installation=True)
     print(f"Applied requirements to '{name}'.")
     return environment
