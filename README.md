@@ -22,19 +22,27 @@ detector, and serves a scoring dashboard.
 │   │   ├── generate_synth_data.py  # Synthetic source data -> 5 source FGs
 │   │   ├── compute_derived_features.py  # Source FGs -> derived feature FGs (+ GE rule)
 │   │   └── compute_batch_features.py    # Slow-moving baselines for online lookup
+│   ├── dbt-fraud/            # dbt/Trino batch fraud pipeline + dashboard
+│   │   ├── fraud_batch_dbt/         # dbt project, SQL model, and tests
+│   │   ├── run_dbt_batch_features.py # SQL model -> Hopsworks feature group
+│   │   ├── dbt_run_graph.py         # dbt artifacts -> run_graph.json + execution_graph.html
+│   │   ├── vendor/                  # cytoscape.js + dagre, inlined into the graph page
+│   │   └── build_superset_dashboard.py # Superset fraud analytics
 │   ├── streaming-features/   # Real-time feature pipelines + job deployment
 │   │   ├── stream_producer.py      # 24x7 producer -> trans_crd_authrztn_online
 │   │   ├── streaming_aggregations.py   # PySpark structured streaming aggregates
-│   │   ├── streaming_model.py     # Streaming model features, training, and scoring
-│   │   ├── train_streaming_model.py  # Train from the online aggregate snapshot
-│   │   └── deploy_jobs.py          # Create the 4 Hopsworks jobs
+│   │   ├── streaming_model.py       # Streaming model features, training, and scoring
+│   │   ├── train_streaming_model.py # Train from the online aggregate snapshot
+│   │   └── deploy_jobs.py          # Create the 7 Hopsworks jobs
 │   ├── train/                # Training pipeline
 │   │   └── train.py                # Feature view, split, train IF, register model
-│   └── inference/            # Inference / serving
-│       ├── app.py                  # Streamlit scoring dashboard
-│       ├── deploy_app.py           # Deploy app.py as a Hopsworks app
-│       ├── streaming-app.py        # Live dashboard over streaming features
-│       └── deploy_streaming_app.py # Deploy the independent streaming app
+│   ├── inference/            # Inference / serving
+│   │   ├── app.py                  # Streamlit scoring dashboard
+│   │   ├── deploy_app.py           # Deploy app.py as a Hopsworks app
+│   │   ├── streaming-app.py        # Live dashboard over streaming features
+│   │   └── deploy_streaming_app.py # Deploy the independent streaming app
+│   └── governance/           # Artifact governance metadata
+│       └── apply_eu_ai_act_tags.py # EU AI Act schema and realistic tag values
 ├── cc_authrztn_dashboard/    # Standalone dashboards for trans_crd_authrztn
 │   ├── app.py                      # Streamlit exploratory dashboard
 │   ├── deploy.py                   # Deploy app.py as a Hopsworks app
@@ -83,7 +91,7 @@ uv pip install --python $PY -r training-requirements.txt   # for EDA + training
 When running scripts locally (outside a Hopsworks job), put the source dirs on the path:
 
 ```bash
-export PYTHONPATH="src/utils:src/batch-features:src/streaming-features:src/train:src/inference"
+export PYTHONPATH="src/utils:src/batch-features:src/streaming-features:src/dbt-fraud:src/train:src/inference:src/governance"
 ```
 
 (The scripts also self-bootstrap this, so plain `python3 src/.../script.py` works too.)
@@ -139,18 +147,64 @@ python3 src/batch-features/compute_batch_features.py              # write online
 python3 src/batch-features/compute_batch_features.py --dry-run
 ```
 
-### 4. Streaming features (deployed Hopsworks jobs)
+### 4. dbt/Trino batch fraud features
+
+Runs in the stock `dbt-pipeline` environment, which already ships `dbt-core` and
+`dbt-trino`. No environment needs to be built. The pipeline expects this
+repository at `<project home>/debitcard`.
+
+Build the SQL model in Trino and ingest its output as the offline
+`dbt_batch_fraud_features` feature group:
 
 ```bash
-python3 src/streaming-features/deploy_jobs.py     # create the 4 jobs (not started)
+python3 src/dbt-fraud/run_dbt_batch_features.py
 ```
 
-Creates `debitcard_stream_producer` (PYTHON, 24x7), `debitcard_streaming_aggr`
-(PYSPARK, 24x7), `debitcard_batch_features` (PYTHON, scheduled), and
-`debitcard_streaming_model_train` (PYTHON, on demand). The producer and
-aggregator must run as deployed jobs because Kafka and Structured Streaming are
-not supported in the terminal Spark session. Start or schedule them from the
-Hopsworks Jobs UI.
+The model produces one row per card and active day. It includes daily risk,
+velocity, amount, decline and diversity features, trailing 7/30-active-day
+features, and a nullable next-active-day fraud label. Trino credentials and the
+cluster CA are obtained from the logged-in Hopsworks project at runtime and are
+not stored in the repository.
+
+The run is `dbt compile` (model SQL), `dbt build` (data tests), then the Trino
+to feature-group ingestion. Each invocation writes its dbt artifacts into its
+own target directory so a later run never overwrites `run_results.json`:
+`Resources/dbt_runs/<job name>/<execution id>/` inside a Hopsworks job,
+`src/dbt-fraud/artifacts/run-<timestamp>/` elsewhere, or the path given with
+`--target-dir`. Besides the standard dbt artifacts (`manifest.json`,
+`run_results.json`, `compiled/`, `logs/dbt.log`) the directory gets:
+
+- `run_graph.json`: manifest and run results joined on `unique_id` into one
+  stable document (DAG, per-node status, timing, failing-row counts, compiled
+  SQL, plus the ingestion step as an external node).
+- `execution_graph.html`: a self-contained cytoscape.js page over
+  `run_graph.json` (dagre layout, nodes colored by status, tests attached to
+  their model, side panel with compiled SQL, timing and errors). The vendored
+  cytoscape/dagre libraries in `src/dbt-fraud/vendor/` are inlined, so the page
+  opens anywhere, including the Hopsworks dataset browser and the
+  `Execution graph` dialog on the job's executions page.
+
+Create or refresh the Superset dashboard after the feature group is materialized:
+
+```bash
+python3 src/dbt-fraud/build_superset_dashboard.py
+```
+
+### 5. Streaming features (deployed Hopsworks jobs)
+
+```bash
+python3 src/streaming-features/deploy_jobs.py     # create the 7 jobs (not started)
+```
+
+Creates `debitcard_stream_producer` (PYTHON, 24x7 at 5 rows per second), `debitcard_streaming_aggr`
+(PYSPARK, 24x7), `debitcard_batch_features` (PYTHON, scheduled),
+`debitcard_streaming_model_train` (PYTHON, on demand),
+`debitcard_dbt_batch_fraud` (PYTHON, scheduled),
+`debitcard_superset_dashboard` (PYTHON, on demand), and
+`debitcard_governance_tags` (PYTHON, on demand). The producer and aggregator
+must run as deployed jobs because Kafka and Structured Streaming are not
+supported in the terminal Spark session. Start the producer before the
+aggregator. Schedule the dbt job after source feature ingestion.
 
 Train the streaming-specific Isolation Forest after the aggregate feature group
 contains at least 100 cards:
@@ -165,7 +219,22 @@ batch feature view or the `fraud_isolation_forest` model. The preparation step
 creates `debit-streaming-train` from the feature-pipeline image for the training
 job and `debit-streaming` from the app-pipeline image for Streamlit.
 
-### 5. EDA
+### 6. EU AI Act governance tags
+
+Register the global `eu_ai_act` tag schema and attach a realistic assessment to
+the example's feature groups and registered fraud models:
+
+```bash
+python3 src/governance/apply_eu_ai_act_tags.py
+```
+
+Creating the global schema requires the Hopsworks platform-administrator role.
+The example classifies the system as minimal or no risk because Annex III point
+5(b) excludes financial-fraud detection from its high-risk creditworthiness use
+case. The tag records human oversight and requires reassessment if the output is
+later used for creditworthiness or independent denial of an essential service.
+
+### 7. EDA
 
 ```bash
 PY=/srv/hops/venv/bin/python3
@@ -175,7 +244,7 @@ cd src/notebooks
 $PY -m papermill eda.ipynb eda_output.ipynb --no-progress-bar
 ```
 
-### 6. Training pipeline
+### 8. Training pipeline
 
 ```bash
 python3 src/train/train.py
@@ -185,7 +254,7 @@ Builds the feature view, takes an 80/20 split, trains the Isolation Forest
 (+ HistGradientBoosting stacker), evaluates, saves plots, and registers the
 `fraud_isolation_forest` model in the Model Registry.
 
-### 7. Inference — scoring dashboard
+### 9. Inference — scoring dashboard
 
 ```bash
 python3 src/inference/deploy_app.py            # deploy + start the Streamlit app
@@ -193,7 +262,7 @@ python3 src/inference/deploy_app.py --stop     # stop
 python3 src/inference/deploy_app.py --delete   # delete
 ```
 
-### 8. Streaming inference dashboard
+### 10. Streaming inference dashboard
 
 ```bash
 python3 src/inference/deploy_streaming_app.py            # deploy + start
@@ -240,6 +309,11 @@ The suite covers:
   value ranges, power-law skew, determinism under a fixed seed).
 - `tests/test_expectations.py` — the Great Expectations completeness contract for
   `fraud_derived_features`.
+- `tests/test_dbt_batch_features.py` — the dbt/Trino batch-feature ingestion.
+- `tests/test_superset_dashboard.py` — the Superset fraud dashboard builder.
+- `tests/test_eu_ai_act_tags.py` — the EU AI Act tag schema and tag values.
+- `tests/test_streaming_model.py` — the streaming model's feature prep, training,
+  and scoring.
 
 Run a single file or test:
 

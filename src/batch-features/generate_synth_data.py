@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 Generate synthetic debit card fraud data and insert into Hopsworks feature groups.
 
@@ -8,10 +9,13 @@ Usage:
     python3 generate_feature_data.py --batch-size 50000
 """
 
+
 # --- make sibling src/ dirs importable. Works both locally (the src/ tree is
 #     present) and on Hopsworks, where jobs co-locate dependency files flat at
 #     runtime (the loop then finds nothing and is a harmless no-op). ---
-import os as _os, sys as _sys
+import os as _os
+import sys as _sys
+
 _SRC = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 for _d in ("utils", "batch-features", "streaming-features", "train", "inference"):
     _p = _os.path.join(_SRC, _d)
@@ -23,29 +27,26 @@ import gc
 import sys
 import time
 
-import numpy as np
-
 import hopsworks
+import numpy as np
 from hsfs.feature import Feature
-
 from synth_utils import (
-    generate_card_pool,
     generate_acct_pool,
+    generate_acct_ttl_tax_cert,
+    generate_card_pool,
+    generate_dbt_crd_trans_dly_aggr_crd,
+    generate_debit,
+    generate_fraud_plan,
     generate_merchant_names,
     generate_processor_ids,
     generate_token_requestor_ids,
+    generate_trans_card_authrzn_sig_tran_aggr,
+    generate_trans_crd_authrztn,
     generate_wallet_ids,
     power_law_indices,
     random_timestamps,
-    generate_fraud_plan,
     slice_fraud_overlay,
-    generate_trans_crd_authrztn,
-    generate_trans_card_authrzn_sig_tran_aggr,
-    generate_dbt_crd_trans_dly_aggr_crd,
-    generate_acct_ttl_tax_cert,
-    generate_debit,
 )
-
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -200,6 +201,7 @@ def create_and_insert(
         #partitioned_by=config.get("partitioned_by"),
         features=config["features"],
         online_enabled=False,
+        statistics_config=False,
     )
 
     num_batches = (total_rows + batch_size - 1) // batch_size
@@ -222,6 +224,7 @@ def create_and_insert(
                 #partitioned_by=config.get("partitioned_by"),
                 features=config["features"],
                 online_enabled=False,
+                statistics_config=False,
             )
 
         batch_rows = min(batch_size, total_rows - i * batch_size)
@@ -248,7 +251,7 @@ def main():
     parser.add_argument("--rows", type=int, default=DEFAULT_TRANS_ROWS,
                         help=f"Number of rows for trans_crd_authrztn (default: {DEFAULT_TRANS_ROWS:,})")
     parser.add_argument("--tables", type=str, default=None,
-                        help=f"Comma-separated table names (default: all)")
+                        help="Comma-separated table names (default: all)")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
                         help=f"Batch size for insertion (default: {DEFAULT_BATCH_SIZE:,})")
     parser.add_argument("--seed", type=int, default=42,
@@ -284,7 +287,7 @@ def main():
     print("Synthetic Debit Card Fraud Data Generator")
     print("=" * 60)
     print(f"Tables: {tables_to_process}")
-    print(f"Row counts:")
+    print("Row counts:")
     for t in tables_to_process:
         print(f"  {t}: {row_counts[t]:,}")
     print(f"Batch size: {batch_size:,}")
@@ -300,7 +303,7 @@ def main():
                 for line in f:
                     if line.startswith("VmRSS:"):
                         return int(line.split()[1]) // 1024
-        except Exception:
+        except (OSError, ValueError):
             return 0
 
     # Generate shared entity pools

@@ -4,7 +4,8 @@ project = hopsworks.login()
 apps = project.get_app_api()
 
 NAME = "cc_authrztn_dashboard"
-APP_PATH = "Users/meb10000/cc_authrztn_dashboard/app.py"
+home = project.home_path.split(f"/Projects/{project.name}/", 1)[1]
+app_path = f"{home}/cc_authrztn_dashboard/app.py"
 
 try:
     existing = apps.get_app(NAME)
@@ -23,7 +24,7 @@ if existing:
 
 app = apps.create_app(
     name=NAME,
-    app_path=APP_PATH,
+    app_path=app_path,
     environment="python-app-pipeline",
     memory=4096,
     cores=1.0,

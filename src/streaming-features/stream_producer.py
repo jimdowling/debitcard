@@ -25,7 +25,7 @@ Design notes
 
 Usage
 -----
-    python3 stream_producer.py                      # 10 tx/s forever
+    python3 stream_producer.py                      # 5 tx/s forever
     python3 stream_producer.py --rate 20            # 20 tx/s
     python3 stream_producer.py --duration-secs 60   # run for 60s then stop
     python3 stream_producer.py --dry-run            # 3 ticks, print samples, no writes
@@ -34,7 +34,9 @@ Usage
 # --- make sibling src/ dirs importable. Works both locally (the src/ tree is
 #     present) and on Hopsworks, where jobs co-locate dependency files flat at
 #     runtime (the loop then finds nothing and is a harmless no-op). ---
-import os as _os, sys as _sys
+import os as _os
+import sys as _sys
+
 _SRC = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 for _d in ("utils", "batch-features", "streaming-features", "train", "inference"):
     _p = _os.path.join(_SRC, _d)
@@ -53,22 +55,22 @@ from generate_synth_data import get_feature_group_configs
 # Reuse the entity-pool builders, sampler, transaction generator, and fraud overlay
 # machinery from the batch pipeline.
 from synth_utils import (
+    _apply_amount_anomaly,
+    _apply_card_testing,
+    _apply_geo_inconsistency,
+    _apply_high_decline_ratio,
+    _apply_merchant_anomaly,
+    _apply_odd_hour,
+    _apply_universal_fraud_signature,
+    _apply_velocity_spike,
+    _make_empty_overlay,
     generate_card_pool,
     generate_merchant_names,
     generate_processor_ids,
     generate_token_requestor_ids,
+    generate_trans_crd_authrztn,
     generate_wallet_ids,
     power_law_indices,
-    generate_trans_crd_authrztn,
-    _make_empty_overlay,
-    _apply_universal_fraud_signature,
-    _apply_velocity_spike,
-    _apply_card_testing,
-    _apply_geo_inconsistency,
-    _apply_merchant_anomaly,
-    _apply_amount_anomaly,
-    _apply_odd_hour,
-    _apply_high_decline_ratio,
 )
 
 ONLINE_FG_NAME = "trans_crd_authrztn_online"
@@ -180,7 +182,7 @@ def _connect():
         name=ONLINE_FG_NAME,
         version=1,
         description="Real-time debit card authorizations (online/streaming source). "
-                    "Same schema as trans_crd_authrztn; fed ~10 tx/s by stream_producer.py.",
+                    "Same schema as trans_crd_authrztn; fed ~5 tx/s by stream_producer.py.",
         primary_key=cfg["primary_key"],
         event_time=cfg["event_time"],
         features=cfg["features"],
@@ -198,7 +200,7 @@ def _reconnect(fg):
     try:
         if fg is not None:
             fg.finalize_multi_part_insert()
-    except Exception as fe:
+    except Exception as fe:  # noqa: BLE001
         print(f"  (ignored finalize error during reconnect: {type(fe).__name__})")
     return _connect()
 
@@ -271,7 +273,7 @@ def run(args):
                 writer.insert(df)
                 inserted = True
                 break
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 backoff = min(2 ** attempt, 30)
                 print(f"  insert failed (attempt {attempt + 1}/{args.max_retries}): "
                       f"{type(e).__name__}: {str(e)[:120]} -> reconnecting in {backoff}s")
@@ -279,7 +281,7 @@ def run(args):
                 try:
                     project, fs, fg, writer = _reconnect(fg)
                     last_relogin = time.time()
-                except Exception as ce:
+                except Exception as ce:  # noqa: BLE001
                     print(f"  reconnect failed: {type(ce).__name__}: {str(ce)[:120]}")
 
         if inserted:
@@ -305,8 +307,8 @@ def run(args):
 
     try:
         fg.finalize_multi_part_insert()
-    except Exception:
-        pass
+    except Exception as fe:  # noqa: BLE001
+        print(f"  (ignored finalize error during shutdown: {type(fe).__name__})")
 
     elapsed = time.time() - started
     print(f"\nDone. Wrote {total_rows:,} rows in {total_ticks} ticks "
@@ -316,8 +318,8 @@ def run(args):
 
 def main():
     p = argparse.ArgumentParser(description="Real-time debit card transaction producer")
-    p.add_argument("--rate", type=int, default=10,
-                   help="Transactions per second (rows per 1s tick). Default 10.")
+    p.add_argument("--rate", type=int, default=5,
+                   help="Transactions per second (rows per 1s tick). Default 5.")
     p.add_argument("--fraud-rate", type=float, default=0.02,
                    help="Target fraction of transactions that are fraud. Default 0.02.")
     p.add_argument("--duration-secs", type=int, default=0,

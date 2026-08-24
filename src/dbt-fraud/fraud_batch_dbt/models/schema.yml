@@ -1,0 +1,16 @@
+version: 2
+
+models:
+  - name: dbt_batch_fraud_features
+    description: Daily card-level fraud features and next-active-day label produced in Trino.
+    columns:
+      - name: batch_feature_id
+        data_tests: [not_null, unique]
+      - name: crd_num
+        data_tests: [not_null]
+      - name: feature_date
+        data_tests: [not_null]
+      - name: txn_count
+        data_tests: [not_null]
+      - name: total_amount
+        data_tests: [not_null]

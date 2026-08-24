@@ -8,12 +8,17 @@ Produces three feature groups:
   - fs_meta_feature_usage : one row per FG feature, with #feature-views it appears in
                             (drives both the "usage" bar and the "unused features" list)
 """
+import os
+
 import pymysql
 import pandas as pd
 import hopsworks
 
+MYSQL_PASSWORD = os.environ.get("HOPSWORKS_MYSQL_PASSWORD")
+if not MYSQL_PASSWORD:
+    raise RuntimeError("Set HOPSWORKS_MYSQL_PASSWORD before running this script")
 MYSQL = dict(host="mysql.service.consul", user="hopsworksroot",
-             password="zltU31lhGQM2U8rmng97", database="hopsworks")
+             password=MYSQL_PASSWORD, database="hopsworks")
 META_PREFIX = "fs_meta_"   # exclude our own meta FGs so the dashboard stays clean
 
 

@@ -11,7 +11,15 @@ import sys
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 _SRC = os.path.join(_ROOT, "src")
 
-for _sub in ("utils", "batch-features", "streaming-features", "train", "inference"):
+for _sub in (
+    "utils",
+    "batch-features",
+    "streaming-features",
+    "dbt-fraud",
+    "governance",
+    "train",
+    "inference",
+):
     _path = os.path.join(_SRC, _sub)
     if os.path.isdir(_path) and _path not in sys.path:
         sys.path.insert(0, _path)

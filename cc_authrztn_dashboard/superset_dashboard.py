@@ -7,7 +7,6 @@ Idempotent — safe to re-run.
 import json
 import hopsworks
 
-PROJECT_NAME = "pnc"
 FG_NAME, FG_VERSION = "trans_crd_authrztn", 1
 DASH_TITLE = "Credit Card Authorization Overview"
 
@@ -223,7 +222,7 @@ def main():
     api = project.get_superset_api()
 
     trino_db_id = find_trino_db_id(api)
-    schema = f"{PROJECT_NAME}_featurestore"
+    schema = f"{project.name}_featurestore"
     sql = f"SELECT * FROM delta.{schema}.{FG_NAME}_{FG_VERSION}"
     dataset_id = ensure_dataset(api, trino_db_id, schema, FG_NAME, sql)
     print("dataset_id:", dataset_id)
