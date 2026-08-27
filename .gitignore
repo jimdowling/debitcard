@@ -212,3 +212,9 @@ __marimo__/
 
 # Local Claude Code config
 .claude/
+
+# Trained model artifacts. src/train/train.py writes the pickle and its evaluation
+# images into ./fraud_isolation_forest_model before registering the model, and the
+# registry is where the model actually lives — the local copy is build output. It is
+# ~7 MB, so committing it once is enough to make every later clone pay for it.
+fraud_isolation_forest_model/
