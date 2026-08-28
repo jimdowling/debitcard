@@ -4,7 +4,8 @@ An end-to-end fraud-detection ML system on the Hopsworks Feature Store, organize
 around the **Feature / Training / Inference (FTI)** pattern. It generates
 synthetic debit-card authorizations with realistic injected fraud schemes,
 engineers features (batch + streaming), trains an Isolation Forest anomaly
-detector, and serves a scoring dashboard.
+detector, and serves it three ways: a Streamlit scoring dashboard, a KServe
+model deployment, and a long-running fraud-triage agent deployment.
 
 ## Repository layout
 
@@ -40,7 +41,12 @@ detector, and serves a scoring dashboard.
 │   │   ├── app.py                  # Streamlit scoring dashboard
 │   │   ├── deploy_app.py           # Deploy app.py as a Hopsworks app
 │   │   ├── streaming-app.py        # Live dashboard over streaming features
-│   │   └── deploy_streaming_app.py # Deploy the independent streaming app
+│   │   ├── deploy_streaming_app.py # Deploy the independent streaming app
+│   │   ├── deploy_model.py         # Deploy the model as a KServe deployment
+│   │   └── fraud_predictor.py      # KServe predictor script for the model
+│   ├── agents/               # Agent deployments
+│   │   ├── fraud_triage_agent.py   # Heartbeat + HTTP triage API on port 8080
+│   │   └── deploy_agent.py         # Deploy it as a Hopsworks agent deployment
 │   └── governance/           # Artifact governance metadata
 │       └── apply_eu_ai_act_tags.py # EU AI Act schema and realistic tag values
 ├── cc_authrztn_dashboard/    # Standalone dashboards for trans_crd_authrztn
@@ -57,8 +63,14 @@ detector, and serves a scoring dashboard.
 │   ├── create-okr-dashboards.sh    # Runs steps 1-3 in order
 │   ├── okrs.md                     # OKR specification
 │   └── README.md                   # OKR dashboards guide
+├── eu_ai_act_demo/           # Standalone EU AI Act tagging demo: a credit-scoring
+│                             #   pipeline run as Hopsworks jobs, every artifact
+│                             #   tagged at creation (see its README.md)
 ├── tests/                    # Unit tests (pytest)
 ├── data/                     # Synthetic source-data spec (CSV)
+├── AUTO_RESEARCH.md          # Spec for an LLM-driven training-experiment loop
+├── run_exp.sh                # Experiment helper: run train.py, print key metrics
+├── results.tsv               # Experiment results log
 ├── conftest.py               # Puts src/ dirs on sys.path for pytest
 ├── requirements.txt          # Data-generation / feature deps
 ├── training-requirements.txt # Training + EDA deps
@@ -91,7 +103,7 @@ uv pip install --python $PY -r training-requirements.txt   # for EDA + training
 When running scripts locally (outside a Hopsworks job), put the source dirs on the path:
 
 ```bash
-export PYTHONPATH="src/utils:src/batch-features:src/streaming-features:src/dbt-fraud:src/train:src/inference:src/governance"
+export PYTHONPATH="src/utils:src/batch-features:src/streaming-features:src/dbt-fraud:src/train:src/inference:src/agents:src/governance"
 ```
 
 (The scripts also self-bootstrap this, so plain `python3 src/.../script.py` works too.)
@@ -234,6 +246,11 @@ The example classifies the system as minimal or no risk because Annex III point
 case. The tag records human oversight and requires reassessment if the output is
 later used for creditworthiness or independent denial of an essential service.
 
+A separate, self-contained variant of this demo lives in
+[`eu_ai_act_demo/`](./eu_ai_act_demo/README.md): a credit-scoring pipeline run
+as Hopsworks jobs where every artifact (dataset, jobs, feature groups, feature
+view, training data, model, deployment) is tagged at creation time.
+
 ### 7. EDA
 
 ```bash
@@ -276,6 +293,35 @@ current per-card snapshot, and reports online-read, model-prediction,
 per-card, and combined latency. The original `app.py`, its feature pipelines,
 and its training pipeline remain independent.
 
+### 11. Inference — KServe model deployment
+
+```bash
+python3 src/inference/deploy_model.py            # deploy + start
+python3 src/inference/deploy_model.py --stop     # stop
+python3 src/inference/deploy_model.py --delete   # delete
+```
+
+Deploys the registered `fraud_isolation_forest` model as a KServe deployment
+named `frauddetector`, serving through `src/inference/fraud_predictor.py`. The
+predictor loads the `{"if_model", "hgbt_model"}` artifact registered by
+`train.py`; when the supervised HGBT stacker is present its probability drives
+the fraud decision, otherwise the Isolation Forest decision function alone does.
+
+### 12. Fraud triage agent deployment
+
+```bash
+python3 src/agents/deploy_agent.py            # deploy + start
+python3 src/agents/deploy_agent.py --stop     # stop
+python3 src/agents/deploy_agent.py --delete   # delete
+```
+
+Deploys `fraud_triage_agent.py` as a long-running Hopsworks agent deployment
+named `fraudtriage` (in the stock `python-agent-pipeline` environment). It
+serves a small HTTP API on port 8080 (`GET /` for status, `POST /triage` with
+`{"amount": <float>}` for a verdict) and logs a heartbeat once per second, so
+the deployment produces a steady live-log stream and a log archive on every
+stop, restart, or scale-to-zero.
+
 ## Dashboards
 
 Two self-contained dashboard suites live at the top level (independent of the FTI
@@ -310,6 +356,8 @@ The suite covers:
 - `tests/test_expectations.py` — the Great Expectations completeness contract for
   `fraud_derived_features`.
 - `tests/test_dbt_batch_features.py` — the dbt/Trino batch-feature ingestion.
+- `tests/test_dbt_run_graph.py` — the dbt run-graph JSON and execution-graph
+  HTML rendering.
 - `tests/test_superset_dashboard.py` — the Superset fraud dashboard builder.
 - `tests/test_eu_ai_act_tags.py` — the EU AI Act tag schema and tag values.
 - `tests/test_streaming_model.py` — the streaming model's feature prep, training,
