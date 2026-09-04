@@ -1,5 +1,7 @@
 # Debit Card Fraud Detection — FTI Pipelines on Hopsworks
 
+Hello
+
 An end-to-end fraud-detection ML system on the Hopsworks Feature Store, organized
 around the **Feature / Training / Inference (FTI)** pattern. It generates
 synthetic debit-card authorizations with realistic injected fraud schemes,
