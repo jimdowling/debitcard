@@ -118,7 +118,7 @@ Hopsworks project (or with a configured API key).
 ### 1. Feature pipeline — generate source data
 
 ```bash
-python3 src/batch-features/generate_synth_data.py                 # 1M txns (default)
+python3 src/batch-features/generate_synth_data.py                 # 5M txns (default)
 python3 src/batch-features/generate_synth_data.py --rows 100000   # smaller run
 python3 src/batch-features/generate_synth_data.py --tables trans_crd_authrztn,debit
 ```
