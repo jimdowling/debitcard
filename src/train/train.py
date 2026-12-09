@@ -535,7 +535,7 @@ def save_and_register_model(model, mr, fv, metrics, X_train):
 
     feature_list_path = os.path.join(model_dir, "feature_list.json")
     with open(feature_list_path, "w") as f:
-        json.dump({"features": DERIVED_FEATURES + TRANS_FEATURES}, f, indent=2)
+        json.dump({"features": list(X_train.columns)}, f, indent=2)
     print(f"  Feature list saved to {feature_list_path}")
 
     print("  Registering model in Hopsworks Model Registry...")
