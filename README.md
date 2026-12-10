@@ -88,7 +88,6 @@ cat > .env <<'EOF'
 HOPSWORKS_HOST=<hopsworks host name or IP, no https://>
 HOPSWORKS_PROJECT=<project name>
 HOPSWORKS_API_KEY=<api key>
-HOPSWORKS_HOSTNAME_VERIFICATION=true
 EOF
 
 set -a; source .env; set +a
